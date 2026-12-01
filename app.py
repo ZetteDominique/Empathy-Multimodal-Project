@@ -19,7 +19,6 @@ state = {
     'fail_streak': 0,
     'mode': 'sympathy',  # 'sympathy' or 'readability'
     'task_index': 0,
-    'task_started_at': time.monotonic(),
     'task_solved': False,
     'undo_timestamps': deque(),
     'last_undo_alert_at': -999.0,
@@ -47,6 +46,16 @@ def log_event(event_type: str, **payload) -> None:
 def mark_activity() -> None:
     state['last_activity'] = time.monotonic()
     state['idle_announced'] = False
+
+
+def sync_task_io(label_el: ui.label, task: CTask) -> None:
+    parts: list[str] = []
+    if task.stdin_data.strip():
+        parts.append(f"Sample stdin:\n{task.stdin_data.strip()}")
+    if task.expected_stdout.strip():
+        parts.append(f"Expected stdout:\n{task.expected_stdout.strip()}")
+    label_el.set_text('\n\n'.join(parts))
+    label_el.set_visibility(bool(parts))
 
 
 def apply_feedback(feedback_label: ui.label, reason: str, focus_line: int | None = None) -> None:
@@ -112,6 +121,14 @@ async def handle_run(
     finally:
         run_btn.enable()
 
+    compile_ms = result.get('compile_ms', 0.0)
+    run_ms = result.get('run_ms', 0.0)
+    timing_summary = (
+        f"Compile: {compile_ms:.1f}ms"
+        if result['stage'] == 'compile'
+        else f"Compile: {compile_ms:.1f}ms | Run: {run_ms:.1f}ms"
+    )
+
     if not result['ok']:
         state['fail_streak'] += 1
         detail = result['output'].strip() or f"(Process exited with code {result['returncode']} and no output)"
@@ -120,9 +137,11 @@ async def handle_run(
             stage=result['stage'],
             returncode=result['returncode'],
             line=result['line'],
+            compile_ms=compile_ms,
+            run_ms=run_ms,
         )
         output_label.set_text(
-            f"[{result['stage']} failed | streak: {state['fail_streak']}]\n{detail}"
+            f"[{result['stage']} failed | streak: {state['fail_streak']} | {timing_summary}]\n{detail}"
         )
         if state['fail_streak'] >= 2:
             target_line = result['line'] or task.focus_line
@@ -134,18 +153,35 @@ async def handle_run(
     prog_out = result['output'] or '(Program exited with code 0 and no output)'
     warning_block = f"[-Wall Warnings]\n{result['warnings']}\n\n" if result.get('warnings') else ''
 
+    if task.difficulty == 'blank':
+        state['fail_streak'] = 0
+        log_event('sandbox_run', compile_ms=compile_ms, run_ms=run_ms)
+        output_label.set_text(
+            f"{warning_block}[Program Output]\n{prog_out}\n\n[Timing]\n{timing_summary}\n\n[Run Info]\n{test_msg}"
+        )
+        feedback_label.set_text(f'Sandbox {timing_summary}.')
+        return
+
     if passed:
         state['fail_streak'] = 0
-        elapsed = round(time.monotonic() - state['task_started_at'], 2)
         first_solve = not state['task_solved']
         state['task_solved'] = True
-        log_event('task_solved', elapsed_sec=elapsed, first_solve=first_solve)
-        output_label.set_text(f"{warning_block}[Program Output]\n{prog_out}\n\n[Test Result]\n{test_msg}")
-        feedback_label.set_text(f'Task passed in {elapsed}s.')
+        log_event(
+            'task_solved',
+            first_solve=first_solve,
+            compile_ms=compile_ms,
+            run_ms=run_ms,
+        )
+        output_label.set_text(
+            f"{warning_block}[Program Output]\n{prog_out}\n\n[Timing]\n{timing_summary}\n\n[Test Result]\n{test_msg}"
+        )
+        feedback_label.set_text(f'Task passed ({timing_summary}).')
     else:
         state['fail_streak'] += 1
-        log_event('test_mismatch', elapsed_sec=round(time.monotonic() - state['task_started_at'], 2))
-        output_label.set_text(f"{warning_block}[Program Output]\n{prog_out}\n\n[Test Result]\n{test_msg}")
+        log_event('test_mismatch', compile_ms=compile_ms, run_ms=run_ms)
+        output_label.set_text(
+            f"{warning_block}[Program Output]\n{prog_out}\n\n[Timing]\n{timing_summary}\n\n[Test Result]\n{test_msg}"
+        )
         if state['fail_streak'] >= 2:
             log_event('struggle_trigger', trigger='fail_streak', line=task.focus_line)
             apply_feedback(feedback_label, 'fail_streak', focus_line=task.focus_line)
@@ -154,7 +190,6 @@ async def handle_run(
 @ui.page('/')
 def main_page() -> None:
     initial_task = current_task()
-    state['task_started_at'] = time.monotonic()
     state['task_solved'] = False
     state['fail_streak'] = 0
     state['undo_timestamps'].clear()
@@ -190,13 +225,11 @@ def main_page() -> None:
                     task_prompt = ui.label(initial_task.prompt).classes(
                         'text-sm text-slate-700 bg-slate-50 p-3 rounded border border-slate-200'
                     )
-                    task_io = ui.label(
-                        f"Sample stdin:\n{initial_task.stdin_data.strip()}\n"
-                        f"Expected stdout:\n{initial_task.expected_stdout.strip()}"
-                    ).classes(
+                    task_io = ui.label('').classes(
                         'text-xs font-mono text-slate-600 bg-slate-50 p-2.5 rounded '
                         'border border-slate-200 whitespace-pre-wrap'
                     )
+                    sync_task_io(task_io, initial_task)
 
                     editor = ui.textarea(
                         label='C Code',
@@ -244,16 +277,12 @@ def main_page() -> None:
                     def on_task_change(e) -> None:
                         state['task_index'] = int(e.value)
                         new_task = current_task()
-                        state['task_started_at'] = time.monotonic()
                         state['task_solved'] = False
                         state['fail_streak'] = 0
                         state['undo_timestamps'].clear()
                         mark_activity()
                         task_prompt.set_text(new_task.prompt)
-                        task_io.set_text(
-                            f"Sample stdin:\n{new_task.stdin_data.strip()}\n"
-                            f"Expected stdout:\n{new_task.expected_stdout.strip()}"
-                        )
+                        sync_task_io(task_io, new_task)
                         editor.value = new_task.starter_code
                         output.set_text('Ready.')
                         feedback.set_text('New task loaded.')

@@ -18,8 +18,14 @@ TASKS: list[CTask] = [
         task_id='task_0_blank',
         title='0. Blank C Sandbox',
         difficulty='blank',
-        prompt='Freeform C coding and debugging workspace. Write or paste your C code and compile with gcc -Wall.',
-        starter_code='',
+        prompt='Freeform C coding and debugging workspace. Edit or run your C code with gcc -Wall.',
+        starter_code=(
+            '#include <stdio.h>\n\n'
+            'int main(){\n'
+            '    printf("Hello World!");\n\n'
+            '    return 0;\n'
+            '}\n'
+        ),
         stdin_data='',
         expected_stdout='',
         focus_line=None,

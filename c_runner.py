@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 PREFERRED_GCC_PATHS = [
@@ -45,6 +46,10 @@ def compile_and_run_c(
             "ok": False,
             "returncode": -1,
             "line": None,
+            "warnings": "",
+            "compile_ms": 0.0,
+            "run_ms": 0.0,
+            "total_ms": 0.0,
             "output": "Compiler error: gcc.exe was not found in PATH or known install directories.",
         }
 
@@ -58,6 +63,7 @@ def compile_and_run_c(
         exe_file = tmp / exe_name
         src_file.write_text(code, encoding="utf-8")
 
+        compile_start = time.perf_counter()
         compile_proc = subprocess.run(
             [gcc_exe, "-Wall", str(src_file), "-o", str(exe_file)],
             capture_output=True,
@@ -65,7 +71,9 @@ def compile_and_run_c(
             env=env,
             timeout=10.0,
         )
+        compile_ms = round((time.perf_counter() - compile_start) * 1000, 2)
         compile_output = (compile_proc.stderr or "") + (compile_proc.stdout or "")
+
         if compile_proc.returncode != 0:
             line_match = re.search(rf"{re.escape(src_file.name)}:(\d+):", compile_output)
             detail = compile_output.strip() or "(no stdout/stderr emitted by compiler)"
@@ -75,12 +83,16 @@ def compile_and_run_c(
                 "returncode": compile_proc.returncode,
                 "line": int(line_match.group(1)) if line_match else None,
                 "warnings": "",
+                "compile_ms": compile_ms,
+                "run_ms": 0.0,
+                "total_ms": compile_ms,
                 "output": f"gcc: {gcc_exe} (exit {compile_proc.returncode})\n{detail}",
             }
 
         warning_match = re.search(rf"{re.escape(src_file.name)}:(\d+):\s*warning:", compile_output)
         warning_line = int(warning_match.group(1)) if warning_match else None
 
+        run_start = time.perf_counter()
         try:
             run_proc = subprocess.run(
                 [str(exe_file)],
@@ -90,20 +102,28 @@ def compile_and_run_c(
                 env=env,
                 timeout=timeout_sec,
             )
+            run_ms = round((time.perf_counter() - run_start) * 1000, 2)
             return {
                 "stage": "run",
                 "ok": run_proc.returncode == 0,
                 "returncode": run_proc.returncode,
                 "line": warning_line,
                 "warnings": compile_output.strip(),
+                "compile_ms": compile_ms,
+                "run_ms": run_ms,
+                "total_ms": round(compile_ms + run_ms, 2),
                 "output": (run_proc.stdout or "") + (run_proc.stderr or ""),
             }
         except subprocess.TimeoutExpired:
+            run_ms = round((time.perf_counter() - run_start) * 1000, 2)
             return {
                 "stage": "run",
                 "ok": False,
                 "returncode": -1,
                 "line": warning_line,
                 "warnings": compile_output.strip(),
+                "compile_ms": compile_ms,
+                "run_ms": run_ms,
+                "total_ms": round(compile_ms + run_ms, 2),
                 "output": f"Execution timed out after {timeout_sec}s.",
             }
