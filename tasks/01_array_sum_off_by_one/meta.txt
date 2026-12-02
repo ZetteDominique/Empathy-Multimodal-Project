@@ -1,0 +1,4 @@
+task_id=task_1_off_by_one
+title=1. Array Sum Off-By-One
+difficulty=novice
+focus_line=9

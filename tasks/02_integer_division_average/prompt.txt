@@ -1,0 +1,1 @@
+Read N integers and print their average formatted to 2 decimal places (%.2f). Fix why the average loses fractional precision.

@@ -1,0 +1,4 @@
+task_id=task_0_blank
+title=0. Blank C Sandbox
+difficulty=blank
+focus_line=

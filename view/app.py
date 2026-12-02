@@ -3,15 +3,24 @@ import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from nicegui import run, ui
-from c_runner import compile_and_run_c
-from tasks import TASKS, CTask, evaluate_task
+from nicegui import app, run, ui
+from c_core.c_runner import compile_and_run_c
+from c_core.tasks import TASKS, CTask, evaluate_task
+from modalities.vision_tracker import VisionTracker
 
-LOG_PATH = Path('telemetry_log.jsonl')
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+LOG_PATH = PROJECT_ROOT / 'telemetry_log.jsonl'
+FACE_MODEL_PATH = PROJECT_ROOT / 'assets' / 'face_landmarker.task'
 
 UNDO_WINDOW_SEC = 5.0
 UNDO_BURST_THRESHOLD = 3
 UNDO_COOLDOWN_SEC = 8.0
+
+vision_tracker = VisionTracker(
+    camera_index=0,
+    poll_interval_sec=0.25,
+    model_path=FACE_MODEL_PATH if FACE_MODEL_PATH.exists() else None,
+)
 
 state = {
     'last_activity': time.monotonic(),
@@ -29,6 +38,37 @@ def current_task() -> CTask:
     return TASKS[state['task_index']]
 
 
+def _vision_payload() -> dict:
+    snap = vision_tracker.get_snapshot()
+    return {
+        'vision_camera_ok': snap.camera_ok,
+        'face_detected': snap.face_detected,
+        'looking_at_screen': snap.looking_at_screen,
+        'gaze_away_sec': snap.gaze_away_sec,
+    }
+
+
+def _format_vision_status() -> tuple[str, str]:
+    snap = vision_tracker.get_snapshot()
+    if not snap.camera_ok:
+        detail = f' ({snap.error})' if snap.error else ''
+        return f'Vision: Camera Offline{detail}', 'text-xs font-mono text-rose-600'
+    if not snap.face_detected:
+        return (
+            f'Vision: No Face Detected | Away: {snap.gaze_away_sec:.1f}s',
+            'text-xs font-mono text-amber-700',
+        )
+    if snap.looking_at_screen:
+        return (
+            f'Vision: Looking at Screen | Away: {snap.gaze_away_sec:.1f}s',
+            'text-xs font-mono text-emerald-700',
+        )
+    return (
+        f'Vision: Looking Away | Away: {snap.gaze_away_sec:.1f}s',
+        'text-xs font-mono text-amber-700',
+    )
+
+
 def log_event(event_type: str, **payload) -> None:
     task = current_task()
     record = {
@@ -37,6 +77,7 @@ def log_event(event_type: str, **payload) -> None:
         'task_id': task.task_id,
         'mode': state['mode'],
         'fail_streak': state['fail_streak'],
+        **_vision_payload(),
         **payload,
     }
     with LOG_PATH.open('a', encoding='utf-8') as f:
@@ -197,7 +238,7 @@ def main_page() -> None:
     with ui.column().classes('w-full min-h-screen items-center justify-start bg-slate-100 p-4'):
         # Main Window Container
         with ui.card().classes(
-            'w-full max-w-6xl p-0 overflow-hidden border border-slate-300 shadow-lg rounded-xl bg-white'
+            'w-full max-w-[1600px] p-0 overflow-hidden border border-slate-300 shadow-lg rounded-xl bg-white'
         ):
             # Window Title Bar
             with ui.row().classes(
@@ -308,8 +349,15 @@ def main_page() -> None:
                             'w-full whitespace-pre-wrap font-mono text-sm text-slate-700 overflow-x-auto'
                         )
 
-                # Right Side Panel: Assistant / Adaptation
+                # Right Side Panel: Vision Status + Assistant / Adaptation
                 with ui.column().classes('w-full md:w-96 gap-3'):
+                    with ui.card().classes('w-full border border-slate-200 shadow-none bg-slate-50'):
+                        ui.label('Vision Sensor').classes(
+                            'text-xs font-semibold uppercase tracking-wider text-slate-500'
+                        )
+                        init_text, init_cls = _format_vision_status()
+                        vision_status = ui.label(init_text).classes(init_cls)
+
                     with ui.card().classes('w-full border border-slate-200 shadow-none'):
                         ui.label('Assistant / Adaptation').classes('font-semibold text-slate-800')
                         feedback = ui.label('No struggle trigger yet.').classes('text-sm text-slate-700')
@@ -319,11 +367,17 @@ def main_page() -> None:
             )
             log_event('task_start', difficulty=initial_task.difficulty)
 
+    def refresh_vision_ui() -> None:
+        text, cls = _format_vision_status()
+        vision_status.set_text(text)
+        vision_status.classes(replace=cls)
+
     def poll_idle() -> None:
         idle_sec = time.monotonic() - state['last_activity']
         if idle_sec >= 15 and not state['idle_announced']:
             state['idle_announced'] = True
             task = current_task()
+            snap = vision_tracker.get_snapshot()
             log_event(
                 'struggle_trigger',
                 trigger='idle',
@@ -331,8 +385,19 @@ def main_page() -> None:
                 line=task.focus_line,
             )
             apply_feedback(feedback, 'idle', focus_line=task.focus_line)
+            if snap.camera_ok and snap.face_detected and not snap.looking_at_screen and state['mode'] == 'sympathy':
+                feedback.set_text('Looked away to think it over? Take your time—you got this!')
 
-    ui.timer(1.0, poll_idle)
+    vision_timer = ui.timer(0.5, refresh_vision_ui)
+    idle_timer = ui.timer(1.0, poll_idle)
+
+    def cleanup_client_timers() -> None:
+        vision_timer.cancel()
+        idle_timer.cancel()
+
+    ui.context.client.on_disconnect(cleanup_client_timers)
 
 
+app.on_startup(vision_tracker.start)
+app.on_shutdown(vision_tracker.stop)
 ui.run(title='EMPATHY C Prototype', port=8081)

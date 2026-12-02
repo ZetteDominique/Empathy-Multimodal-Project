@@ -1,0 +1,1 @@
+Read N integers and print their sum. Fix the loop/indexing bug so it sums all N elements without reading out of bounds or miscounting.

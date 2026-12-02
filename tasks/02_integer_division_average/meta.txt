@@ -1,0 +1,4 @@
+task_id=task_2_average_type
+title=2. Integer Division in Average
+difficulty=intermediate
+focus_line=10
