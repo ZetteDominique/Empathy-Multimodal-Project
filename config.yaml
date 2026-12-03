@@ -1,0 +1,130 @@
+# EMPATHY Term Project — Central Study & Prototype Configuration
+# All thresholds, timing, counterbalancing, and frozen message variants live here.
+# A SHA-256 hash of this file is recorded in every session log for reproducibility.
+
+app:
+  title: "C Debugging Study Workspace"
+  port: 8081
+  assistant_name: "Debbie"
+  admin_key_env: "EMPATHY_ADMIN_KEY"
+  default_admin_key: "empathy-admin"
+
+study:
+  practice_task_id: "practice_larger"
+  practice_time_limit_sec: 300
+  task_time_limit_sec: 420
+  pretest_intermediate_min_score: 4   # out of 6 diagnostic C items
+
+  task_sets:
+    A: ["A1_array_sum", "A2_average"]
+    B: ["B1_count_evens", "B2_find_max"]
+    C: ["C1_digit_sum", "C2_letter_grade"]
+
+  conditions: ["control", "verbal", "implicit"]
+
+  # All 6 permutations of the 3 conditions (counterbalanced within each expertise group)
+  condition_orders:
+    - ["control", "verbal", "implicit"]
+    - ["control", "implicit", "verbal"]
+    - ["verbal", "control", "implicit"]
+    - ["verbal", "implicit", "control"]
+    - ["implicit", "control", "verbal"]
+    - ["implicit", "verbal", "control"]
+
+  # 3-row Latin square for task-set assignment (rotated independently of condition order)
+  task_set_orders:
+    - ["A", "B", "C"]
+    - ["B", "C", "A"]
+    - ["C", "A", "B"]
+
+behavior:
+  # Compile / test failure streak & Jadud Error Quotient
+  fail_streak_threshold: 2
+  eq_window: 6
+  eq_high_threshold: 0.50
+
+  # Rapid undo burst (editor-level undo events)
+  undo_window_sec: 5.0
+  undo_burst_threshold: 3
+
+  # Deletion burst ("tear it down" editing)
+  delete_window_sec: 10.0
+  delete_min_chars: 25
+  delete_ratio_threshold: 0.40
+  delete_block_chars: 40
+
+  # Idle detection with grace periods & gaze gating
+  idle_threshold_sec: 40.0
+  idle_start_grace_sec: 60.0
+  idle_post_run_grace_sec: 20.0
+  gaze_away_trigger_sec: 5.0
+
+  # Intervention scheduler (identical across Control, Verbal, and Implicit)
+  scheduler:
+    cooldown_sec: 45.0
+    max_interventions_per_task: 4
+    guaranteed_first_failure: true
+    productive_edit_reset_sec: 25.0
+
+vision:
+  camera_index: 0
+  poll_interval_sec: 0.25
+  calibration_sec: 5.0
+  enable_blendshapes: true    # logged for exploratory analysis only; never a trigger
+
+# Frozen, length-matched message bank.
+# Placeholders: {line_hint} (e.g., "line 9" or "the highlighted section"), {short_reason}
+messages:
+  control:
+    guaranteed_first_error:
+      - "{short_reason} Check {line_hint}."
+      - "Run did not pass yet. {short_reason} Inspect {line_hint}."
+      - "{short_reason} Review {line_hint} and try again."
+      - "Issue detected near {line_hint}. {short_reason}"
+    fail_streak:
+      - "Repeated run failures detected. {short_reason} Check {line_hint}."
+      - "Multiple consecutive errors. {short_reason} Review {line_hint}."
+      - "{short_reason} Focus on {line_hint} before running again."
+      - "Still not passing. {short_reason} Inspect {line_hint}."
+    rapid_undo:
+      - "Several undos detected. Pause edits and inspect {line_hint}."
+      - "Rapid edit reversals detected. Review the logic at {line_hint}."
+      - "Multiple undos in a row. Check {line_hint} against the task output."
+      - "Frequent undos detected. Re-read {line_hint} carefully."
+    deletion_burst:
+      - "Large code deletion detected. Check {line_hint} against the task requirements."
+      - "Heavy deletions detected. Review the sample I/O and inspect {line_hint}."
+      - "Substantial edits undone or removed. Inspect {line_hint}."
+      - "Multiple deletions in a row. Verify the logic near {line_hint}."
+    idle:
+      - "No edits for a while. Review the sample I/O and check {line_hint}."
+      - "Paused on this task. Compare expected output with the logic at {line_hint}."
+      - "Idle interval reached. Inspect {line_hint} and the compiler output."
+      - "Taking a pause? Re-check the task prompt and {line_hint}."
+
+  verbal:
+    guaranteed_first_error:
+      - "Hitting an early snag can feel frustrating, and almost every programmer runs into bugs like this right away. {short_reason} Take a look at {line_hint} — you have got this!"
+      - "Seeing a red error right away is never fun, though it is completely normal when debugging C. {short_reason} Check {line_hint} when you are ready — you can work through it!"
+      - "Don't let that first error discourage you — even experienced C developers trip over issues like this. {short_reason} Have a close look at {line_hint}, you are on the right track!"
+      - "Bugs on the first run can be annoying, so remember it happens to everyone learning or debugging. {short_reason} Start by checking {line_hint} — you will get it sorted out!"
+    fail_streak:
+      - "Back-to-back errors can be really frustrating, and every coder hits stubborn streaks like this. {short_reason} Take a quick breath and check {line_hint} — you are closer than it feels!"
+      - "Running into several failures in a row is tough, but debugging streaks happen to all of us. {short_reason} Focus gently on {line_hint} — you have got the skills to crack this!"
+      - "I know seeing repeated errors feels exhausting, and it is totally normal on tricky C bugs. {short_reason} Step back for a second and inspect {line_hint} — you can figure it out!"
+      - "Stubborn bugs like this can wear anyone down, so do not be hard on yourself. {short_reason} Take another calm look at {line_hint} — you are making progress and you got this!"
+    rapid_undo:
+      - "Undoing edits quickly can feel stressful, and rewinding back and forth is super common when hunting a bug. Pause for a breath and inspect {line_hint} — you will spot it soon!"
+      - "Going back and forth on edits is frustrating, though almost everyone debugs that way sometimes. Give yourself a calm moment to check {line_hint} — you are doing fine, keep going!"
+      - "Rapid undos usually mean a bug is being stubborn, and that happens to every programmer. Take a breath, slow down, and review {line_hint} — you can definitely work this out!"
+      - "Rewinding changes a lot can make anyone feel stuck, and it is completely normal while debugging C. Take a brief pause and look at {line_hint} — you have got this!"
+    deletion_burst:
+      - "Erasing big chunks of code can feel discouraging, and most programmers have been right where you are. Take a calm breath and inspect {line_hint} — you can rebuild and solve this!"
+      - "Tearing down code when something won't work is frustrating, though it is a very normal part of debugging. Pause for a moment and check {line_hint} — you will get through it!"
+      - "Deleting a lot at once can feel overwhelming, so remember every developer runs into moments like this. Step back briefly and review {line_hint} — you are fully capable of solving this!"
+      - "Clearing out edits feels tough when a bug won't budge, and it happens to everyone in C. Take a short breath and look closely at {line_hint} — you have got this!"
+    idle:
+      - "Staring at a stubborn bug can feel tiring, and needing extra time to think is completely normal. When you are ready, revisit the sample I/O and {line_hint} — you can crack this!"
+      - "Taking a long pause on a tricky bug is totally okay — every coder needs quiet thinking time. Have a fresh look at the expected output and {line_hint} — you got this!"
+      - "Feeling stuck for a bit can be frustrating, though stepping back often helps things click. Gently compare the prompt with {line_hint} whenever you are ready — you will figure it out!"
+      - "Working through a tough spot takes patience, and it is normal for C bugs to need a pause. Take your time and check {line_hint} again — you are doing great!"

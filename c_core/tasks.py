@@ -1,84 +1,90 @@
-from dataclasses import dataclass
+"""Load debugging tasks from the tasks/ folder.
+
+Each task folder contains:
+  meta.txt     key=value lines: task_id, title, set (practice|A|B|C|sandbox), focus_line, bug_types
+  prompt.txt   instructions shown to the participant
+  starter.c    buggy starting code shown in the editor
+  solution.c   reference fix (never shown; used by tests to validate the task)
+  tests/NN.in + tests/NN.out   test cases; 01 is the visible sample, the rest are hidden
+"""
+from dataclasses import dataclass, field
 from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+TASKS_DIR = PROJECT_ROOT / "tasks"
 
 
 @dataclass(frozen=True)
 class CTask:
     task_id: str
     title: str
-    difficulty: str  # 'blank', 'novice', or 'intermediate'
+    task_set: str
     prompt: str
     starter_code: str
-    stdin_data: str
-    expected_stdout: str
     focus_line: int | None
+    bug_types: tuple[str, ...] = ()
+    tests: tuple[dict, ...] = field(default_factory=tuple)
+    folder: Path | None = None
+
+    @property
+    def sample(self) -> dict | None:
+        return self.tests[0] if self.tests else None
 
 
-def _read_optional_txt(path: Path) -> str:
-    if not path.exists():
-        return ''
-    return path.read_text(encoding='utf-8').replace('\r\n', '\n')
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8").replace("\r\n", "\n") if path.exists() else ""
 
 
-def _parse_meta_txt(path: Path) -> dict[str, str]:
+def _parse_meta(path: Path) -> dict[str, str]:
     data: dict[str, str] = {}
-    for raw_line in _read_optional_txt(path).splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith('#') or '=' not in line:
-            continue
-        key, value = line.split('=', 1)
-        data[key.strip()] = value.strip()
+    for raw in _read(path).splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            data[key.strip()] = value.strip()
     return data
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+def _load_tests(folder: Path) -> tuple[dict, ...]:
+    tests_dir = folder / "tests"
+    if not tests_dir.exists():
+        return ()
+    cases = []
+    for i, inp in enumerate(sorted(tests_dir.glob("*.in"))):
+        cases.append({
+            "name": "sample" if i == 0 else f"hidden {i}",
+            "stdin": _read(inp),
+            "expected": _read(inp.with_suffix(".out")),
+            "visible": i == 0,
+        })
+    return tuple(cases)
 
 
-def load_tasks_from_dir(tasks_dir: Path = PROJECT_ROOT / 'tasks') -> list[CTask]:
+def load_tasks(tasks_dir: Path = TASKS_DIR) -> dict[str, CTask]:
+    tasks: dict[str, CTask] = {}
     if not tasks_dir.exists():
-        return []
-
-    loaded: list[CTask] = []
+        return tasks
     for folder in sorted(p for p in tasks_dir.iterdir() if p.is_dir()):
-        meta_path = folder / 'meta.txt'
-        if not meta_path.exists():
+        meta = _parse_meta(folder / "meta.txt")
+        if not meta.get("task_id") or not meta.get("title"):
             continue
-
-        meta = _parse_meta_txt(meta_path)
-        task_id = meta.get('task_id')
-        title = meta.get('title')
-        if not task_id or not title:
-            continue
-
-        focus_raw = meta.get('focus_line', '')
-        focus_line = int(focus_raw) if focus_raw.isdigit() else None
-
-        loaded.append(
-            CTask(
-                task_id=task_id,
-                title=title,
-                difficulty=meta.get('difficulty', 'novice'),
-                prompt=_read_optional_txt(folder / 'prompt.txt').strip(),
-                starter_code=_read_optional_txt(folder / 'starter.txt'),
-                stdin_data=_read_optional_txt(folder / 'stdin.txt'),
-                expected_stdout=_read_optional_txt(folder / 'expected.txt'),
-                focus_line=focus_line,
-            )
+        focus = meta.get("focus_line", "")
+        tasks[meta["task_id"]] = CTask(
+            task_id=meta["task_id"],
+            title=meta["title"],
+            task_set=meta.get("set", "sandbox"),
+            prompt=_read(folder / "prompt.txt").strip(),
+            starter_code=_read(folder / "starter.c"),
+            focus_line=int(focus) if focus.isdigit() else None,
+            bug_types=tuple(b for b in meta.get("bug_types", "").split(",") if b),
+            tests=_load_tests(folder),
+            folder=folder,
         )
-    return loaded
+    return tasks
 
 
-TASKS: list[CTask] = load_tasks_from_dir()
+TASKS: dict[str, CTask] = load_tasks()
 
 
-def normalize_output(text: str) -> str:
-    return '\n'.join(line.rstrip() for line in text.replace('\r\n', '\n').strip().splitlines())
-
-
-def evaluate_task(task: CTask, actual_stdout: str) -> tuple[bool, str]:
-    if task.expected_stdout.strip() == '':
-        return True, 'Freeform task executed (no expected test output configured).'
-    actual_norm = normalize_output(actual_stdout)
-    expected_norm = normalize_output(task.expected_stdout)
-    if actual_norm == expected_norm:
-        return True, f'Test passed! Expected: {expected_norm!r} | Got: {actual_norm!r}'
-    return False, f'Test mismatch. Expected: {expected_norm!r} | Got: {actual_norm!r}'
+def tasks_in_set(task_set: str) -> list[CTask]:
+    return [t for t in TASKS.values() if t.task_set == task_set]

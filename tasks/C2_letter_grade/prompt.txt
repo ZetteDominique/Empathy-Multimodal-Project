@@ -1,0 +1,2 @@
+Read a score from 0 to 100 and print exactly one letter grade: A (90-100), B (80-89), C (70-79), otherwise F.
+The program below has bugs. Fix it so it passes the tests.

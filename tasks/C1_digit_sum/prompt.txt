@@ -1,0 +1,2 @@
+Read a positive integer and print the sum of its digits (e.g. 1234 -> 10).
+The program below has bugs. Fix it so it passes the tests.

@@ -1,9 +1,4 @@
-nicegui 
-pandas 
-numpy 
-scipy 
-matplotlib 
-seaborn 
-google-genai
-opencv-python
-mediapipe
+nicegui>=3.0,<5.0
+PyYAML>=6.0,<7.0
+opencv-python>=4.10
+mediapipe>=0.10

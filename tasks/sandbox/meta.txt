@@ -1,0 +1,5 @@
+task_id=sandbox
+title=Free C Sandbox (demo only)
+set=sandbox
+focus_line=
+bug_types=

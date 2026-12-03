@@ -1,130 +1,98 @@
-# Empathy Multimodal Project — C Debugging Prototype
+# Empathy Multimodal Project — *When Empathy Annoys*
 
-A local desktop-framed NiceGUI application for C programming and debugging tasks that compiles user code with `gcc -Wall`, evaluates program output against task test cases, tracks visual focus/gaze via `VisionTracker`, logs behavioral and multimodal telemetry, and delivers adaptive feedback across experimental conditions (`Verbal Sympathy` vs. `Readability Adaptation`).
+An experimental C debugging workbench (NiceGUI + offline Monaco Editor + `gcc -Wall` + opt-in MediaPipe gaze sensing) built for the **EMPATHY** term project at De La Salle University (AY 2026–2027, Term 1).
+
+It tests a **2 (Expertise: Novice vs. Intermediate) × 3 (Condition: Control vs. Verbal Sympathy vs. Implicit Readability Adaptation)** mixed experimental design:
+
+- **Control (Neutral):** Named assistant (*Debbie*) gives a brief factual line pointer with no affective language and no UI adaptation.
+- **Verbal Sympathy:** Same assistant delivers explicit empathic encouragement paired with the same factual line pointer (length-matched, pre-validated variants in `config.yaml`).
+- **Implicit Readability Adaptation:** Zero assistant chat messages. Escalating silent UI changes driven by detected struggle severity:
+  - **Severity 1:** Highlights the target/error line in Monaco + gutter marker and scrolls it into view.
+  - **Severity 2:** Replaces raw `gcc` output with a single plain-language explanation (`c_core/gcc_explainer.py`) or a character-level expected-vs-actual diff, tucking full compiler output into a collapsed drawer.
+  - **Severity 3:** Activates Focus Mode — dims code outside ±3 lines of the error, increases editor font/line-height, and hides non-essential chrome.
 
 ---
 
-## 1. System Overview & Architecture
-
-The application separates the UI, C execution/task domain, multimodal trackers, and tests:
+## 1. Architecture & File Layout
 
 | Path | Responsibility |
 | :--- | :--- |
-| `main.py` | Root entry point that imports `view.app` and launches the workspace (`start.bat` runs `python main.py`). |
-| `view/app.py` | NiceGUI desktop-framed interface (`port=8081`), wider container (`max-w-[1600px]`), task selector, editor keybindings (`Tab` 4-space indent, `Ctrl+Z` / `Cmd+Z` tracking), live `Vision Sensor` status indicator, struggle detection timers/triggers, `VisionTracker` startup/shutdown hooks, and JSONL telemetry writer. |
-| `c_core/c_runner.py` | Locates `gcc` (checking `PATH` and fallback directories such as `C:\msys64\ucrt64\bin\gcc.exe`), compiles source code via `gcc -Wall <file>.c -o <exe>` inside an isolated `TemporaryDirectory`, captures `-Wall` warnings/errors, measures `compile_ms` and `run_ms`, and runs the executable with `stdin` and timeout protection. |
-| `c_core/tasks.py` | Defines the `CTask` dataclass, resolves `tasks/` relative to the project root, loads task folders dynamically, and performs normalized output comparison (`evaluate_task`). |
-| `modalities/vision_tracker.py` | Background webcam + MediaPipe `FaceLandmarker` (`assets/face_landmarker.task`) sampler with graceful fallback when dependencies, camera, or model file are unavailable, tracking `camera_ok`, `face_detected`, `looking_at_screen`, and `gaze_away_sec`. |
-| `tests/test_vision.py` | Standalone lifecycle and gaze-tracking check for `VisionTracker`. |
-| `tasks/` | Directory containing individual task subfolders (`00_blank_sandbox`, `01_array_sum_off_by_one`, `02_integer_division_average`) defined with plain `.txt` files. |
+| `main.py` | Entry point (`start.bat` launches `.venv\Scripts\python.exe main.py`). |
+| `config.yaml` | Single configuration file: study timing, counterbalancing orders, struggle thresholds, scheduler cooldown/caps, and frozen Control/Verbal message bank. SHA-256 hash is logged in every session. |
+| `c_core/c_runner.py` | Compiles C once via `gcc -Wall` (with compile timeout handling), runs visible + hidden test cases with output truncation and runtime timeout protection. |
+| `c_core/tasks.py` | Loads tasks (`practice`, matched sets `A`/`B`/`C`, `sandbox`) from `tasks/`. |
+| `c_core/gcc_explainer.py` | Deterministic ~20-rule regex explainer mapping common `gcc` diagnostics and runtime crashes to plain language (including correcting missing-`;` line numbers back to the offending line). |
+| `modalities/behavior.py` | Pure, unit-testable `BehaviorMonitor` computing failure streaks, Jadud (2006) Error Quotient, editor-level undo bursts, deletion bursts, and gaze-gated idle with a unified intervention scheduler (cooldown, per-task cap, guaranteed first-failure exposure, mute handling). |
+| `modalities/vision_tracker.py` | Opt-in webcam + MediaPipe `FaceLandmarker` sampler (never opened before consent; never saves frames). Tracks yaw + pitch with 5s calibration, per-session `reset()`, exploratory blendshapes (`browDown`, `mouthPress`), and reports `None` (unknown) when unavailable. |
+| `study/session.py` | Isolated per-participant `SessionState` (persisted across refreshes), 18-way counterbalancing (`AssignmentCounter`), flow state machine, non-repeating message picker, and per-session JSONL telemetry v2 writer. |
+| `study/questionnaires.py` | RA 10173 consent copy, 6-item C diagnostic pre-test & expertise classifier, self-efficacy, SAM mood check, PETS short form, intrusiveness/annoyance scale, NASA-TLX/cognitive load, manipulation checks, ranking, and debrief. |
+| `view/editor.py` | Offline Monaco Editor component (vendored in `static/monaco/vs/`) with C highlighting, line/focus decorations, `Ctrl+Enter` run shortcut, and editor-level undo/redo/paste/blur telemetry. |
+| `view/adaptations.py` | Maps scheduled struggle decisions to Control, Verbal, or Implicit UI adaptations plus safe HTML diff rendering. |
+| `view/app.py` | Blinded participant study flow (`/`), Live Demo Mode (`/?demo=1`), and password-gated Researcher Console (`/admin`). |
+| `analysis/analyze.py` | Flattens `data/raw/*.jsonl` into `trials.csv`, `blocks.csv`, `interventions.csv`, fits linear mixed-effects models (`statsmodels`), runs Holm-corrected paired contrasts + RQ3 detector validation, and saves publication plots. |
+| `tasks/` | 1 practice task + 6 seeded-bug tasks in 3 matched sets (`A`, `B`, `C`), each with `starter.c`, `solution.c`, and 3–4 visible/hidden test cases, plus a freeform `sandbox`. |
+| `tests/` | Automated `pytest` suite covering tasks, runner, explainer, behavior rules, counterbalancing, vision safety, and analysis pipeline. |
 
 ---
 
-## 2. Task Directory Structure (`tasks/`)
-
-Tasks are loaded in alphabetical folder order from `tasks/` without modifying Python code. Each task folder uses plain `.txt` files:
-
-```text
-tasks/
-  00_blank_sandbox/
-    meta.txt
-    prompt.txt
-    starter.txt
-    stdin.txt
-    expected.txt
-  01_array_sum_off_by_one/
-    meta.txt
-    prompt.txt
-    starter.txt
-    stdin.txt
-    expected.txt
-  02_integer_division_average/
-    meta.txt
-    prompt.txt
-    starter.txt
-    stdin.txt
-    expected.txt
-```
-
-### Task File Reference
-* `meta.txt`: Key-value configuration lines (`task_id`, `title`, `difficulty`, `focus_line`).
-* `prompt.txt`: Task instructions displayed above the code editor.
-* `starter.txt`: Optional initial C code loaded into the editor (can be left empty).
-* `stdin.txt`: Optional standard input fed to the compiled binary during execution.
-* `expected.txt`: Optional expected `stdout` used for grading (if empty, the task runs as a freeform sandbox).
-
----
-
-## 3. Prerequisites & Setup
+## 2. Setup & Running
 
 ### Prerequisites
-* **Python 3.10+**
-* **GCC Compiler** (e.g., MSYS2 UCRT64 installed at `C:\msys64\ucrt64\bin\gcc.exe`, MinGW, or Dev-C++).
-* **Optional MediaPipe Face Landmarker Model:** Place `face_landmarker.task` at `assets/face_landmarker.task` for facial landmark and screen-gaze estimation (`VisionTracker` still runs with a camera fallback if the model file is absent).
+* **Python 3.10+** (project `.venv` uses Python 3.13)
+* **GCC Compiler** (`gcc` on `PATH`, MSYS2, or MinGW)
+* **Optional MediaPipe Model:** `assets/face_landmarker.task` (for opt-in webcam gaze/blendshapes)
 
-### Installation & Launch
-1. Install Python dependencies:
-   ```cmd
-   install.bat
-   ```
-   *(Runs `pip install -r requirements.txt`)*
-2. Optionally test `VisionTracker` standalone:
-   ```cmd
-   python tests/test_vision.py
-   ```
-3. Launch the workspace:
-   ```cmd
-   start.bat
-   ```
-   *(Runs `python main.py` and serves the UI on `http://localhost:8081`)*
+### Install & Launch
+```cmd
+install.bat
+start.bat
+```
+Open **`http://localhost:8081`** in a browser.
+
+### Environment Variables (Optional)
+* `EMPATHY_ADMIN_KEY`: Password for `/admin` (default: `empathy-admin`).
+* `EMPATHY_STORAGE_SECRET`: Session cookie signing secret (default: local dev string).
 
 ---
 
-## 4. Workspace Features
+## 3. Running a Study Session vs. Live Demo
 
-* **Window-Framed Layout:** Dark title bar (`C Debugging Workspace`), main left column with task prompt, sample I/O, code editor, action controls, and bottom `Compiler / Program Output` card, paired with a right-side column containing the live `Vision Sensor` status card and `Assistant / Adaptation` panel.
-* **Editor Ergonomics:**
-  * Browser spellcheck, autocomplete, and autocorrect are disabled (`spellcheck="false"`) to prevent false underlines on C syntax.
-  * Pressing `Tab` inserts 4 spaces without shifting focus away from the textarea.
-* **Compiler & Execution Timing:**
-  * Executes `gcc -Wall` and surfaces both compiler errors and `-Wall` warnings alongside program `stdout`/`stderr`.
-  * Measures and displays real compilation and execution durations (`compile_ms` and `run_ms`).
+### Study Session (Blinded)
+1. Researcher opens **`http://localhost:8081/admin`** and unlocks with `EMPATHY_ADMIN_KEY`.
+2. Enter a pseudonymous `Participant ID` (e.g., `P001`) and select `Auto (classify from pre-test)` or explicitly assign `Novice` / `Intermediate`.
+3. Click **Create Session** and open the generated `/?sid=<code >` link on the participant's browser.
+4. The app walks the participant end-to-end without restarts:
+   `Consent (+ optional webcam)` → `Background & 6-item C Pre-Test` → `(5s Webcam Calibration)` → `Practice Task (no assistant)` → `3 Counterbalanced Blocks (2 tasks each + 1-item frustration check + block survey)` → `Final Assistant Ranking` → `Debrief`.
+5. Per-session telemetry is saved to `data/raw/<participant>_<timestamp>_<sid>.jsonl` (ignored by Git).
 
----
-
-## 5. Struggle Detection & Experimental Conditions
-
-The workspace monitors three behavioral signals and adapts the right-side assistant message based on the selected mode:
-
-| Struggle Signal | Trigger Rule | Verbal Sympathy Mode | Readability Adaptation Mode |
-| :--- | :--- | :--- | :--- |
-| **Failure Streak** | `fail_streak >= 2` consecutive compile errors, runtime failures, or test mismatches | Encouraging, empathetic reassurance | Directs attention to compiler/runtime output and the target line |
-| **Rapid Undos** | `>= 3` undo keystrokes (`Ctrl+Z` / `Cmd+Z`) within `5.0s` (`8.0s` cooldown) | Normalizes rewinding edits while debugging | Prompts pausing rapid edits and inspecting logic around `focus_line` |
-| **Idle Time** | `>= 15.0s` without editor edits, undo presses, or runs | Reassures user to take their time (with a gaze-aware prompt if looking away while face is detected in sympathy mode) | Prompts reviewing task I/O and inspecting `focus_line` |
+### Week 14 Live Presentation Demo Mode
+Open **`http://localhost:8081/?demo=1`** (or click **Open Live Demo Mode** in `/admin`). Demo mode unlocks a top control bar to switch tasks, toggle `Control` / `Verbal Sympathy` / `Implicit Adaptation`, and trigger Severity 1 / 2 / 3 on demand. Demo logs are tagged `demo_mode: true` and excluded from `analysis/analyze.py` automatically.
 
 ---
 
-## 6. Telemetry Log Schema (`telemetry_log.jsonl`)
+## 4. Running Tests & Statistical Analysis
 
-Every interaction is appended as a single JSON object per line to `telemetry_log.jsonl` (ignored by Git via `.gitignore`):
+```cmd
+:: Run all unit & integration tests
+.venv\Scripts\python.exe -m pytest -v tests/
 
-### Common Fields (All Events)
-* `ts_utc` (string): ISO-8601 UTC timestamp.
-* `event` (string): Event identifier (`task_start`, `sandbox_run`, `run_failure`, `test_mismatch`, `task_solved`, `undo_key`, `struggle_trigger`, `mode_change`).
-* `task_id` (string): Active task identifier (e.g., `task_0_blank`, `task_1_off_by_one`).
-* `mode` (string): Active condition (`"sympathy"` or `"readability"`).
-* `fail_streak` (int): Current consecutive failure count at the time of the event.
-* `vision_camera_ok` (bool): Whether the webcam stream is active.
-* `face_detected` (bool): Whether a face is currently detected.
-* `looking_at_screen` (bool): Whether gaze/head pose is estimated as looking toward the screen.
-* `gaze_away_sec` (float): Cumulative seconds spent looking away or without focus.
+:: Analyze collected study logs in data/raw/ -> data/processed/
+.venv\Scripts\python.exe analysis\analyze.py
 
-### Event-Specific Payloads
-* `task_start`: `difficulty`
-* `sandbox_run`: `compile_ms`, `run_ms`
-* `run_failure`: `stage` (`"compile"` or `"run"`), `returncode`, `line`, `compile_ms`, `run_ms`
-* `test_mismatch`: `compile_ms`, `run_ms`
-* `task_solved`: `first_solve` (bool), `compile_ms`, `run_ms`
-* `undo_key`: `undos_in_window`, `window_sec`
-* `struggle_trigger`: `trigger` (`"fail_streak"`, `"rapid_undo"`, or `"idle"`), `line`, plus `undos_in_window`/`window_sec` or `idle_sec`
-* `mode_change`: `new_mode`
+:: Test the analysis & plotting pipeline on 24 synthetic participants (writes to data/synthetic_test/)
+.venv\Scripts\python.exe analysis\analyze.py --demo-synthetic 24
+```
+
+Outputs generated in `data/processed/`:
+* `trials.csv`, `blocks.csv`, `interventions.csv`
+* `summary_report.txt` (descriptives, Linear Mixed-Effects Models, Holm-corrected contrasts, RQ3 detector precision/recall/Spearman ρ)
+* `figures/interaction_annoyance_empathy.png`, `figures/manipulation_check.png`, `figures/behavioral_outcomes.png`
+
+---
+
+## 5. Telemetry v2 Data Dictionary (`data/raw/*.jsonl`)
+
+Every line is one JSON event containing common context fields:
+`ts_utc`, `t_session_ms`, `participant_id`, `session_id`, `expertise_group`, `condition_order`, `task_set_order`, `block` (`0` = practice, `1..3` = study), `condition`, `task_id`, `task_set`, `trial_index`, `struggle_severity`, `event`, plus nullable vision fields (`vision_available`, `vision_camera_ok`, `face_detected`, `looking_at_screen`, `gaze_away_sec`, `away_streak_sec`, `brow_down_score`, `mouth_press_score`).
+
+Key events: `session_start`, `consent`, `pretest_submitted`, `vision_calibration`, `task_start`, `edit`, `undo`, `redo`, `paste`, `window_blur`, `window_focus`, `run` (includes full `code` snapshot, `outcome`, `error_type`, `error_quotient`, timings), `struggle_detected`, `intervention_shown`, `intervention_dismissed` (`dismiss_latency_ms`), `assistant_muted` / `assistant_unmuted`, `adaptation_relaxed`, `focus_view_exited`, `task_end`, `questionnaire`, `preference`, `session_end`.

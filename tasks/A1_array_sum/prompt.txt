@@ -1,0 +1,2 @@
+Read an integer N, then N integers, and print their sum.
+The program below has bugs. Fix it so it passes the tests.

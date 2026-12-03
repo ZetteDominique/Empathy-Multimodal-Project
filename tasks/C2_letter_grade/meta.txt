@@ -1,0 +1,5 @@
+task_id=C2_letter_grade
+title=Letter Grade
+set=C
+focus_line=13
+bug_types=undeclared_identifier,missing_break

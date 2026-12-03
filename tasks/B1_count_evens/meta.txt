@@ -1,0 +1,5 @@
+task_id=B1_count_evens
+title=Count Even Numbers
+set=B
+focus_line=10
+bug_types=missing_comma,wrong_operator

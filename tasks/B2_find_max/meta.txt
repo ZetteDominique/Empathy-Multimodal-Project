@@ -1,0 +1,5 @@
+task_id=B2_find_max
+title=Find the Maximum
+set=B
+focus_line=5
+bug_types=undeclared_identifier,wrong_initialization

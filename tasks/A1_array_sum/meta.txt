@@ -1,0 +1,5 @@
+task_id=A1_array_sum
+title=Array Sum
+set=A
+focus_line=13
+bug_types=missing_semicolon,off_by_one

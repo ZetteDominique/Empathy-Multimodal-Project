@@ -1,3 +1,4 @@
+"""Compile C code once with gcc -Wall and run it against one or more test inputs."""
 import os
 import re
 import shutil
@@ -8,9 +9,14 @@ from pathlib import Path
 
 PREFERRED_GCC_PATHS = [
     Path(r"C:\msys64\ucrt64\bin\gcc.exe"),
+    Path(r"C:\msys64\mingw64\bin\gcc.exe"),
+    Path(r"C:\Program Files\mingw64\bin\gcc.exe"),
     Path(r"C:\MinGW\bin\gcc.exe"),
     Path(r"C:\Dev-Cpp\bin\gcc.exe"),
 ]
+SOURCE_NAME = "program.c"
+MAX_OUTPUT_CHARS = 10_000
+COMPILE_TIMEOUT_SEC = 15.0
 
 
 def find_gcc() -> str | None:
@@ -28,102 +34,117 @@ def _build_gcc_env(gcc_exe: str) -> dict[str, str]:
     gcc_dir = str(Path(gcc_exe).resolve().parent)
     current_path = env.get("PATH", "")
     if gcc_dir.lower() not in current_path.lower():
-        env["PATH"] = f"{gcc_dir};{current_path}" if current_path else gcc_dir
+        env["PATH"] = f"{gcc_dir}{os.pathsep}{current_path}" if current_path else gcc_dir
     return env
 
 
-def compile_and_run_c(
-    code: str,
-    stdin_data: str = "",
-    timeout_sec: float = 3.0,
-    filename_stem: str = "program",
-) -> dict:
-    """Compile with `gcc -Wall <file>.c -o <exe>` and run the resulting binary."""
+def _cap(text: str) -> str:
+    if len(text) <= MAX_OUTPUT_CHARS:
+        return text
+    return text[:MAX_OUTPUT_CHARS] + f"\n... [output truncated after {MAX_OUTPUT_CHARS} characters]"
+
+
+def normalize_output(text: str) -> str:
+    return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").strip().splitlines())
+
+
+def _first_line(pattern: str, text: str) -> int | None:
+    m = re.search(pattern, text)
+    return int(m.group(1)) if m else None
+
+
+def compile_and_test(code: str, tests: list[dict], timeout_sec: float = 2.0) -> dict:
+    """Compile `code` and run it on each test ({'name','stdin','expected','visible'}).
+
+    Tests run in order and stop at the first failure (the visible sample test is first),
+    so an infinite loop costs one timeout instead of several.
+
+    `outcome` is one of: compile_error, runtime_error, timeout, mismatch, pass.
+    With no tests, the program runs once on empty stdin ("sandbox") and passes if it exits 0.
+    """
+    result = {
+        "outcome": "compile_error",
+        "compiled": False,
+        "compile_output": "",
+        "warnings": "",
+        "error_line": None,
+        "warning_line": None,
+        "compile_ms": 0.0,
+        "run_ms": 0.0,
+        "tests": [],
+        "tests_passed": 0,
+        "tests_total": len(tests),
+        "failed_test": None,
+    }
     gcc_exe = find_gcc()
     if not gcc_exe:
-        return {
-            "stage": "compile",
-            "ok": False,
-            "returncode": -1,
-            "line": None,
-            "warnings": "",
-            "compile_ms": 0.0,
-            "run_ms": 0.0,
-            "total_ms": 0.0,
-            "output": "Compiler error: gcc.exe was not found in PATH or known install directories.",
-        }
+        result["compile_output"] = "Compiler error: gcc was not found in PATH or known install directories."
+        return result
 
     env = _build_gcc_env(gcc_exe)
-    safe_stem = Path(filename_stem).stem or "program"
-
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
-        src_file = tmp / f"{safe_stem}.c"
-        exe_name = f"{safe_stem}.exe" if os.name == "nt" else safe_stem
-        exe_file = tmp / exe_name
-        src_file.write_text(code, encoding="utf-8")
+        src = tmp / SOURCE_NAME
+        exe = tmp / ("program.exe" if os.name == "nt" else "program")
+        src.write_text(code, encoding="utf-8")
 
-        compile_start = time.perf_counter()
-        compile_proc = subprocess.run(
-            [gcc_exe, "-Wall", str(src_file), "-o", str(exe_file)],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=10.0,
-        )
-        compile_ms = round((time.perf_counter() - compile_start) * 1000, 2)
-        compile_output = (compile_proc.stderr or "") + (compile_proc.stdout or "")
-
-        if compile_proc.returncode != 0:
-            line_match = re.search(rf"{re.escape(src_file.name)}:(\d+):", compile_output)
-            detail = compile_output.strip() or "(no stdout/stderr emitted by compiler)"
-            return {
-                "stage": "compile",
-                "ok": False,
-                "returncode": compile_proc.returncode,
-                "line": int(line_match.group(1)) if line_match else None,
-                "warnings": "",
-                "compile_ms": compile_ms,
-                "run_ms": 0.0,
-                "total_ms": compile_ms,
-                "output": f"gcc: {gcc_exe} (exit {compile_proc.returncode})\n{detail}",
-            }
-
-        warning_match = re.search(rf"{re.escape(src_file.name)}:(\d+):\s*warning:", compile_output)
-        warning_line = int(warning_match.group(1)) if warning_match else None
-
-        run_start = time.perf_counter()
+        t0 = time.perf_counter()
         try:
-            run_proc = subprocess.run(
-                [str(exe_file)],
-                input=stdin_data,
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=timeout_sec,
+            proc = subprocess.run(
+                [gcc_exe, "-Wall", str(src), "-o", str(exe)],
+                capture_output=True, text=True, env=env, timeout=COMPILE_TIMEOUT_SEC,
             )
-            run_ms = round((time.perf_counter() - run_start) * 1000, 2)
-            return {
-                "stage": "run",
-                "ok": run_proc.returncode == 0,
-                "returncode": run_proc.returncode,
-                "line": warning_line,
-                "warnings": compile_output.strip(),
-                "compile_ms": compile_ms,
-                "run_ms": run_ms,
-                "total_ms": round(compile_ms + run_ms, 2),
-                "output": (run_proc.stdout or "") + (run_proc.stderr or ""),
-            }
         except subprocess.TimeoutExpired:
-            run_ms = round((time.perf_counter() - run_start) * 1000, 2)
-            return {
-                "stage": "run",
-                "ok": False,
-                "returncode": -1,
-                "line": warning_line,
-                "warnings": compile_output.strip(),
-                "compile_ms": compile_ms,
-                "run_ms": run_ms,
-                "total_ms": round(compile_ms + run_ms, 2),
-                "output": f"Execution timed out after {timeout_sec}s.",
-            }
+            result["compile_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            result["compile_output"] = f"Compilation timed out after {COMPILE_TIMEOUT_SEC:.0f}s."
+            return result
+        result["compile_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        # Show paths relative to the temp dir so learners see "program.c:6:5: error: ..."
+        compile_out = ((proc.stderr or "") + (proc.stdout or "")).replace(str(src), SOURCE_NAME)
+        compile_out = compile_out.replace(tmpdir + os.sep, "")
+        result["compile_output"] = _cap(compile_out.strip())
+        result["error_line"] = _first_line(rf"{re.escape(SOURCE_NAME)}:(\d+):\d+:\s*(?:fatal )?error:", compile_out)
+        result["warning_line"] = _first_line(rf"{re.escape(SOURCE_NAME)}:(\d+):\d+:\s*warning:", compile_out)
+
+        if proc.returncode != 0:
+            return result
+
+        result["compiled"] = True
+        result["warnings"] = result["compile_output"]
+        run_cases = tests or [{"name": "run", "stdin": "", "expected": None, "visible": True}]
+
+        for case in run_cases:
+            t1 = time.perf_counter()
+            entry = {"name": case["name"], "visible": case.get("visible", False),
+                     "stdin": case.get("stdin", ""), "expected": case.get("expected"),
+                     "actual": "", "returncode": None, "timed_out": False, "passed": False}
+            try:
+                rp = subprocess.run(
+                    [str(exe)], input=case.get("stdin", ""), capture_output=True, text=True,
+                    env=env, timeout=timeout_sec, cwd=tmpdir,
+                )
+                entry["returncode"] = rp.returncode
+                entry["actual"] = _cap((rp.stdout or "") + (rp.stderr or ""))
+            except subprocess.TimeoutExpired as exc:
+                entry["timed_out"] = True
+                partial = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                entry["actual"] = _cap(partial)
+            entry["run_ms"] = round((time.perf_counter() - t1) * 1000, 1)
+            result["run_ms"] = round(result["run_ms"] + entry["run_ms"], 1)
+
+            if entry["timed_out"]:
+                result["outcome"] = "timeout"
+            elif entry["returncode"] != 0:
+                result["outcome"] = "runtime_error"
+            elif entry["expected"] is not None and normalize_output(entry["actual"]) != normalize_output(entry["expected"]):
+                result["outcome"] = "mismatch"
+            else:
+                entry["passed"] = True
+                result["tests_passed"] += 1
+            result["tests"].append(entry)
+            if not entry["passed"]:
+                result["failed_test"] = entry
+                return result
+
+        result["outcome"] = "pass"
+        return result

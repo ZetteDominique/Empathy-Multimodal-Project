@@ -1,10 +1,15 @@
 repomix-output*.xml
 telemetry_log.jsonl
+data/raw/
+data/processed/
+data/synthetic_test/
+data/assignments.json
 __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
 .pytest_cache/
+.nicegui/
 .venv/
 venv/
 build/
