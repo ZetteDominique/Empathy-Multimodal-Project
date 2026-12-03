@@ -7,3 +7,4 @@ seaborn
 google-genai
 opencv-python
 mediapipe
+sounddevice

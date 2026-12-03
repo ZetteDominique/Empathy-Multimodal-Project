@@ -14,6 +14,20 @@ class CTask:
     focus_line: int | None
 
 
+FALLBACK_TASKS: list[CTask] = [
+    CTask(
+        task_id='task_0_blank',
+        title='0. Blank C Sandbox',
+        difficulty='blank',
+        prompt='Freeform C coding and debugging workspace. No task folders loaded.',
+        starter_code='#include <stdio.h>\n\nint main(void) {\n    return 0;\n}\n',
+        stdin_data='',
+        expected_stdout='',
+        focus_line=None,
+    )
+]
+
+
 def _read_optional_txt(path: Path) -> str:
     if not path.exists():
         return ''
@@ -29,6 +43,7 @@ def _parse_meta_txt(path: Path) -> dict[str, str]:
         key, value = line.split('=', 1)
         data[key.strip()] = value.strip()
     return data
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,6 +85,10 @@ def load_tasks_from_dir(tasks_dir: Path = PROJECT_ROOT / 'tasks') -> list[CTask]
 TASKS: list[CTask] = load_tasks_from_dir()
 
 
+def active_tasks() -> list[CTask]:
+    return TASKS if TASKS else FALLBACK_TASKS
+
+
 def normalize_output(text: str) -> str:
     return '\n'.join(line.rstrip() for line in text.replace('\r\n', '\n').strip().splitlines())
 
@@ -82,3 +101,18 @@ def evaluate_task(task: CTask, actual_stdout: str) -> tuple[bool, str]:
     if actual_norm == expected_norm:
         return True, f'Test passed! Expected: {expected_norm!r} | Got: {actual_norm!r}'
     return False, f'Test mismatch. Expected: {expected_norm!r} | Got: {actual_norm!r}'
+
+def on_task_change(e) -> None:
+    state['task_index'] = int(e.value)
+    new_task = current_task()
+    state['task_solved'] = False
+    state['fail_streak'] = 0
+    state['undo_timestamps'].clear()
+    mark_activity()
+    task_prompt.set_text(new_task.prompt)
+    sync_task_io(task_io, new_task)
+    editor.set_value(new_task.starter_code)
+    editor.update()
+    output.set_text('Ready.')
+    feedback.set_text('New task loaded.')
+    log_event('task_start', difficulty=new_task.difficulty)

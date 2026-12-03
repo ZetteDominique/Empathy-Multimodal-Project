@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from nicegui import app, run, ui
 from c_core.c_runner import compile_and_run_c
-from c_core.tasks import TASKS, CTask, evaluate_task
+from c_core.tasks import CTask, active_tasks, evaluate_task
+from modalities.audio_tracker import AudioTracker
 from modalities.vision_tracker import VisionTracker
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +23,13 @@ vision_tracker = VisionTracker(
     model_path=FACE_MODEL_PATH if FACE_MODEL_PATH.exists() else None,
 )
 
+audio_tracker = AudioTracker(
+    device=None,
+    sample_rate=16000,
+    block_duration_sec=0.2,
+    speech_rms_threshold=0.02,
+)
+
 state = {
     'last_activity': time.monotonic(),
     'idle_announced': False,
@@ -35,7 +43,10 @@ state = {
 
 
 def current_task() -> CTask:
-    return TASKS[state['task_index']]
+    tasks = active_tasks()
+    idx = max(0, min(int(state['task_index']), len(tasks) - 1))
+    state['task_index'] = idx
+    return tasks[idx]
 
 
 def _vision_payload() -> dict:
@@ -44,29 +55,70 @@ def _vision_payload() -> dict:
         'vision_camera_ok': snap.camera_ok,
         'face_detected': snap.face_detected,
         'looking_at_screen': snap.looking_at_screen,
+        'head_yaw': snap.head_yaw,
+        'head_pitch': snap.head_pitch,
         'gaze_away_sec': snap.gaze_away_sec,
+        'current_gaze_away_sec': snap.current_gaze_away_sec,
+        'longest_gaze_away_sec': snap.longest_gaze_away_sec,
+        'gaze_away_streak_count': snap.gaze_away_streak_count,
     }
 
 
-def _format_vision_status() -> tuple[str, str]:
+def _audio_payload() -> dict:
+    snap = audio_tracker.get_snapshot()
+    return {
+        'mic_ok': snap.mic_ok,
+        'speaking': snap.speaking,
+        'rms_level': snap.rms_level,
+        'speech_sec': snap.speech_sec,
+        'silence_sec': snap.silence_sec,
+    }
+
+
+def _vision_status_lines() -> list[tuple[str, str]]:
     snap = vision_tracker.get_snapshot()
     if not snap.camera_ok:
         detail = f' ({snap.error})' if snap.error else ''
-        return f'Vision: Camera Offline{detail}', 'text-xs font-mono text-rose-600'
+        return [(f'Status: Camera Offline{detail}', 'text-xs font-mono text-rose-600')]
+
     if not snap.face_detected:
-        return (
-            f'Vision: No Face Detected | Away: {snap.gaze_away_sec:.1f}s',
-            'text-xs font-mono text-amber-700',
-        )
-    if snap.looking_at_screen:
-        return (
-            f'Vision: Looking at Screen | Away: {snap.gaze_away_sec:.1f}s',
-            'text-xs font-mono text-emerald-700',
-        )
-    return (
-        f'Vision: Looking Away | Away: {snap.gaze_away_sec:.1f}s',
-        'text-xs font-mono text-amber-700',
+        status_line = ('Status: No Face Detected', 'text-xs font-mono text-amber-700')
+    elif snap.looking_at_screen:
+        status_line = ('Status: Looking at Screen', 'text-xs font-mono text-emerald-700')
+    else:
+        status_line = ('Status: Looking Away', 'text-xs font-mono text-amber-700')
+
+    neutral_cls = 'text-xs font-mono text-slate-700'
+    return [
+        status_line,
+        (f'Away Total: {snap.gaze_away_sec:.1f}s', neutral_cls),
+        (f'Current Streak: {snap.current_gaze_away_sec:.1f}s', neutral_cls),
+        (f'Longest Streak: {snap.longest_gaze_away_sec:.1f}s', neutral_cls),
+        (f'Streak Count: #{snap.gaze_away_streak_count}', neutral_cls),
+        (f'Head Yaw: {snap.head_yaw:+.2f}', neutral_cls),
+        (f'Head Pitch: {snap.head_pitch:+.2f}', neutral_cls),
+    ]
+
+
+def _audio_status_lines() -> list[tuple[str, str]]:
+    snap = audio_tracker.get_snapshot()
+    if not snap.mic_ok:
+        detail = f' ({snap.error})' if snap.error else ''
+        return [(f'Status: Mic Offline{detail}', 'text-xs font-mono text-rose-600')]
+
+    state_label = 'Speaking' if snap.speaking else 'Quiet'
+    state_cls = (
+        'text-xs font-mono text-emerald-700'
+        if snap.speaking
+        else 'text-xs font-mono text-slate-700'
     )
+    neutral_cls = 'text-xs font-mono text-slate-700'
+    return [
+        (f'Status: {state_label}', state_cls),
+        (f'RMS Level: {snap.rms_level:.4f}', neutral_cls),
+        (f'Speech Time: {snap.speech_sec:.1f}s', neutral_cls),
+        (f'Silence Time: {snap.silence_sec:.1f}s', neutral_cls),
+    ]
 
 
 def log_event(event_type: str, **payload) -> None:
@@ -78,6 +130,7 @@ def log_event(event_type: str, **payload) -> None:
         'mode': state['mode'],
         'fail_streak': state['fail_streak'],
         **_vision_payload(),
+        **_audio_payload(),
         **payload,
     }
     with LOG_PATH.open('a', encoding='utf-8') as f:
@@ -228,12 +281,24 @@ async def handle_run(
             apply_feedback(feedback_label, 'fail_streak', focus_line=task.focus_line)
 
 
+def _start_trackers() -> None:
+    vision_tracker.start()
+    audio_tracker.start()
+
+
+def _stop_trackers() -> None:
+    vision_tracker.stop()
+    audio_tracker.stop()
+
+
 @ui.page('/')
 def main_page() -> None:
     initial_task = current_task()
     state['task_solved'] = False
     state['fail_streak'] = 0
     state['undo_timestamps'].clear()
+    tasks = active_tasks()
+    task_options = {idx: t.title for idx, t in enumerate(tasks)}
 
     with ui.column().classes('w-full min-h-screen items-center justify-start bg-slate-100 p-4'):
         # Main Window Container
@@ -256,7 +321,6 @@ def main_page() -> None:
             with ui.row().classes('w-full gap-4 p-4 items-start'):
                 # Left Main Area: Task + Editor + Controls + Compiler Output at Bottom
                 with ui.column().classes('flex-1 min-w-[320px] gap-3'):
-                    task_options = {idx: t.title for idx, t in enumerate(TASKS)}
                     task_select = ui.select(
                         task_options,
                         value=state['task_index'],
@@ -324,7 +388,8 @@ def main_page() -> None:
                         mark_activity()
                         task_prompt.set_text(new_task.prompt)
                         sync_task_io(task_io, new_task)
-                        editor.value = new_task.starter_code
+                        editor.set_value(new_task.starter_code)
+                        editor.update()
                         output.set_text('Ready.')
                         feedback.set_text('New task loaded.')
                         log_event('task_start', difficulty=new_task.difficulty)
@@ -349,14 +414,30 @@ def main_page() -> None:
                             'w-full whitespace-pre-wrap font-mono text-sm text-slate-700 overflow-x-auto'
                         )
 
-                # Right Side Panel: Vision Status + Assistant / Adaptation
+                # Right Side Panel: Sensors + Assistant / Adaptation
                 with ui.column().classes('w-full md:w-96 gap-3'):
-                    with ui.card().classes('w-full border border-slate-200 shadow-none bg-slate-50'):
-                        ui.label('Vision Sensor').classes(
+                    with ui.card().classes('w-full border border-slate-200 shadow-none bg-slate-50 gap-2'):
+                        ui.label('Sensors').classes(
                             'text-xs font-semibold uppercase tracking-wider text-slate-500'
                         )
-                        init_text, init_cls = _format_vision_status()
-                        vision_status = ui.label(init_text).classes(init_cls)
+
+                        with ui.column().classes('w-full gap-0.5') as vision_box:
+                            ui.label('Vision').classes(
+                                'text-[11px] font-semibold uppercase tracking-wide text-slate-500'
+                            )
+                            vision_labels: list[ui.label] = []
+                            for text, cls in _vision_status_lines():
+                                vision_labels.append(ui.label(text).classes(cls))
+
+                        ui.separator().classes('my-1')
+
+                        with ui.column().classes('w-full gap-0.5') as audio_box:
+                            ui.label('Audio').classes(
+                                'text-[11px] font-semibold uppercase tracking-wide text-slate-500'
+                            )
+                            audio_labels: list[ui.label] = []
+                            for text, cls in _audio_status_lines():
+                                audio_labels.append(ui.label(text).classes(cls))
 
                     with ui.card().classes('w-full border border-slate-200 shadow-none'):
                         ui.label('Assistant / Adaptation').classes('font-semibold text-slate-800')
@@ -367,10 +448,32 @@ def main_page() -> None:
             )
             log_event('task_start', difficulty=initial_task.difficulty)
 
-    def refresh_vision_ui() -> None:
-        text, cls = _format_vision_status()
-        vision_status.set_text(text)
-        vision_status.classes(replace=cls)
+    def _sync_vertical_labels(
+        container: ui.column,
+        heading: str,
+        labels: list[ui.label],
+        lines: list[tuple[str, str]],
+    ) -> list[ui.label]:
+        if len(labels) != len(lines):
+            container.clear()
+            with container:
+                ui.label(heading).classes(
+                    'text-[11px] font-semibold uppercase tracking-wide text-slate-500'
+                )
+                return [ui.label(text).classes(cls) for text, cls in lines]
+        for lbl, (text, cls) in zip(labels, lines):
+            lbl.set_text(text)
+            lbl.classes(replace=cls)
+        return labels
+
+    def refresh_sensors_ui() -> None:
+        nonlocal vision_labels, audio_labels
+        vision_labels = _sync_vertical_labels(
+            vision_box, 'Vision', vision_labels, _vision_status_lines()
+        )
+        audio_labels = _sync_vertical_labels(
+            audio_box, 'Audio', audio_labels, _audio_status_lines()
+        )
 
     def poll_idle() -> None:
         idle_sec = time.monotonic() - state['last_activity']
@@ -385,19 +488,24 @@ def main_page() -> None:
                 line=task.focus_line,
             )
             apply_feedback(feedback, 'idle', focus_line=task.focus_line)
-            if snap.camera_ok and snap.face_detected and not snap.looking_at_screen and state['mode'] == 'sympathy':
+            if (
+                snap.camera_ok
+                and snap.face_detected
+                and not snap.looking_at_screen
+                and state['mode'] == 'sympathy'
+            ):
                 feedback.set_text('Looked away to think it over? Take your time—you got this!')
 
-    vision_timer = ui.timer(0.5, refresh_vision_ui)
+    sensor_timer = ui.timer(0.5, refresh_sensors_ui)
     idle_timer = ui.timer(1.0, poll_idle)
 
     def cleanup_client_timers() -> None:
-        vision_timer.cancel()
+        sensor_timer.cancel()
         idle_timer.cancel()
 
     ui.context.client.on_disconnect(cleanup_client_timers)
 
 
-app.on_startup(vision_tracker.start)
-app.on_shutdown(vision_tracker.stop)
+app.on_startup(_start_trackers)
+app.on_shutdown(_stop_trackers)
 ui.run(title='EMPATHY C Prototype', port=8081)
