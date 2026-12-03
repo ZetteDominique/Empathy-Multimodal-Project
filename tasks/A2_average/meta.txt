@@ -1,0 +1,5 @@
+task_id=A2_average
+title=Average of N Numbers
+set=A
+focus_line=14
+bug_types=undeclared_identifier,integer_division

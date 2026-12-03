@@ -1,0 +1,2 @@
+Read two integers and print the larger one (print either if they are equal).
+This short practice program has a bug. Fix it so it passes the tests.

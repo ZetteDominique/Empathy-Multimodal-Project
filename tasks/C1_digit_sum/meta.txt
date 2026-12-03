@@ -1,0 +1,5 @@
+task_id=C1_digit_sum
+title=Sum of Digits
+set=C
+focus_line=10
+bug_types=missing_semicolon,infinite_loop

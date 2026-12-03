@@ -1,0 +1,133 @@
+"""Tests for counterbalancing, streamlined Google Forms study flow, vision/audio safety, and analysis."""
+from dataclasses import dataclass
+import json
+from pathlib import Path
+
+from analysis.analyze import analyze, generate_synthetic_dataset
+from modalities.audio_tracker import AudioTracker
+from modalities.tts_engine import FEMALE_VOICES, cache_path_for
+from modalities.vision_tracker import VisionTracker, compute_head_pose_ratios, is_looking_at_screen
+from study.session import (
+    AssignmentCounter,
+    SessionState,
+    compute_schedule,
+    format_google_form_url,
+    load_config,
+)
+
+
+def test_counterbalancing_covers_all_18_pairs_per_group() -> None:
+    cfg, _ = load_config()
+    seen = set()
+    for n in range(18):
+        cond_order, set_order = compute_schedule(cfg, n)
+        assert sorted(cond_order) == ["control", "implicit", "verbal"]
+        assert sorted(set_order) == ["A", "B", "C"]
+        seen.add((tuple(cond_order), tuple(set_order)))
+    assert len(seen) == 18
+
+
+def test_google_form_url_formatting() -> None:
+    cfg = {"google_forms": {"post_block_url": "https://docs.google.com/forms/d/e/x/viewform?entry.1={participant_id}&entry.2={block}"}}
+    url = format_google_form_url(cfg, "post_block_url", "P001", block=2)
+    assert "entry.1=P001" in url and "entry.2=2" in url
+
+
+def test_session_isolation_flow_and_non_repeating_messages(tmp_path: Path) -> None:
+    cfg, cfg_hash = load_config()
+    counter = AssignmentCounter(tmp_path / "assignments.json")
+    s1 = SessionState("sid1", "P001", cfg, cfg_hash, "abc123", expertise_group="novice")
+    s2 = SessionState("sid2", "P002", cfg, cfg_hash, "abc123", expertise_group="intermediate")
+    s1.log_path = tmp_path / "p1.jsonl"
+    s2.log_path = tmp_path / "p2.jsonl"
+
+    s1.condition_order, s1.task_set_order = counter.next_schedule(cfg, "P001", "novice")
+    s2.condition_order, s2.task_set_order = counter.next_schedule(cfg, "P002", "intermediate")
+
+    # Practice -> Block 1 Task 1 -> Task 2 -> block_break -> Block 2 ... -> debrief
+    s1.start_current_task(force=True)
+    assert s1.stage == "practice" and s1.active_condition == "none"
+    s1.finish_current_task("solved")
+    assert s1.stage == "task" and s1.block_idx == 0 and s1.task_in_block == 0
+    s1.finish_current_task("solved")
+    assert s1.stage == "task" and s1.block_idx == 0 and s1.task_in_block == 1
+    s1.finish_current_task("solved")
+    assert s1.stage == "block_break"
+    s1.continue_after_block_break()
+    assert s1.stage == "task" and s1.block_idx == 1
+
+    # Session isolation: mutating s1 does not affect s2
+    s1.behavior.set_muted(True)
+    assert s2.behavior.muted is False
+    assert s2.stage == "practice"
+
+    # Non-repeating message selection
+    prev_id = None
+    for _ in range(12):
+        mid, text = s1.pick_message("verbal", "fail_streak", "Compile error.", 6)
+        assert mid != prev_id
+        assert "line 6" in text
+        prev_id = mid
+
+    # Telemetry v2 includes both vision and audio fields cleanly as None when off
+    s1.log("test_event", extra=42)
+    rec = json.loads(s1.log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["vision_available"] is False and rec["face_detected"] is None
+    assert rec["audio_available"] is False and rec["audio_rms_level"] is None
+
+
+def test_vision_and_audio_trackers_unknown_when_stopped() -> None:
+    vt = VisionTracker(model_path=None)
+    snap = vt.get_snapshot()
+    assert snap.camera_ok is False and snap.face_detected is None and snap.looking_at_screen is None
+    assert snap.longest_streak_sec is None and snap.streak_count is None
+
+    at = AudioTracker()
+    asnap = at.get_snapshot()
+    assert asnap.mic_ok is False and asnap.is_speaking is None and asnap.rms_level == 0.0
+    assert asnap.status_label == "Mic Offline"
+
+    # Adaptive noise floor + vocal sigh/burst detection (pure chunk simulation)
+    at._process_chunk(0.004, 0.05, now=1.0)
+    at._process_chunk(0.004, 0.05, now=1.2)
+    # Sharp high-RMS outburst lasting >= 0.35s triggers a vocal burst
+    at._process_chunk(0.08, 0.16, now=2.0)
+    at._process_chunk(0.09, 0.17, now=2.2)
+    snap_burst = at._process_chunk(0.08, 0.16, now=2.5)
+    assert snap_burst.vocal_burst_count == 1 and snap_burst.vocal_frustration_burst is True
+
+    # Female neural TTS voices configured & deterministic cache path
+    assert "en-US-AvaNeural" in FEMALE_VOICES and "en-PH-RosaNeural" in FEMALE_VOICES
+    assert cache_path_for("hello", "en-US-AvaNeural").suffix == ".mp3"
+
+    @dataclass
+    class Pt:
+        x: float
+        y: float
+
+    pts = [Pt(0.5, 0.5) for _ in range(300)]
+    pts[33], pts[263] = Pt(0.40, 0.40), Pt(0.60, 0.40)
+    pts[10], pts[152] = Pt(0.50, 0.25), Pt(0.50, 0.75)
+    pts[1] = Pt(0.50, 0.51)
+    yaw, pitch = compute_head_pose_ratios(pts)
+    assert is_looking_at_screen(yaw, pitch) is True
+
+    pts[1] = Pt(0.50, 0.68)  # pitched down at keyboard
+    assert is_looking_at_screen(*compute_head_pose_ratios(pts)) is False
+
+
+def test_analysis_pipeline_end_to_end(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "processed"
+    generate_synthetic_dataset(raw_dir, n_participants=18, seed=7)
+    res = analyze(raw_dir, out_dir)
+
+    assert (out_dir / "trials.csv").exists()
+    assert (out_dir / "blocks.csv").exists()
+    assert (out_dir / "interventions.csv").exists()
+    assert (out_dir / "summary_report.txt").exists()
+    assert len(res["plots"]) == 3
+    for p in res["plots"]:
+        assert p.exists() and p.stat().st_size > 1000
+    assert len(res["blocks"]) == 18 * 3
+    assert len(res["trials"]) == 18 * 6
