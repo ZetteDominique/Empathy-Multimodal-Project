@@ -1,6 +1,6 @@
 # Empathy Multimodal Project — C Debugging Prototype
 
-A local desktop-framed NiceGUI application for C programming and debugging tasks that compiles user code with `gcc -Wall`, evaluates program output against task test cases, tracks visual focus/gaze via `VisionTracker`, logs behavioral and multimodal telemetry, and delivers adaptive feedback across experimental conditions (`Verbal Sympathy` vs. `Readability Adaptation`).
+A local desktop-framed NiceGUI application for C programming and debugging tasks that compiles user code with `gcc -Wall`, evaluates program output against task test cases, tracks visual focus/gaze/head pose via `VisionTracker` and microphone voice/RMS activity via `AudioTracker`, logs behavioral and multimodal telemetry, and delivers adaptive feedback across experimental conditions (`Verbal Sympathy` vs. `Readability Adaptation`).
 
 ---
 
@@ -11,18 +11,20 @@ The application separates the UI, C execution/task domain, multimodal trackers, 
 | Path | Responsibility |
 | :--- | :--- |
 | `main.py` | Root entry point that imports `view.app` and launches the workspace (`start.bat` runs `python main.py`). |
-| `view/app.py` | NiceGUI desktop-framed interface (`port=8081`), wider container (`max-w-[1600px]`), task selector, editor keybindings (`Tab` 4-space indent, `Ctrl+Z` / `Cmd+Z` tracking), live `Vision Sensor` status indicator, struggle detection timers/triggers, `VisionTracker` startup/shutdown hooks, and JSONL telemetry writer. |
+| `view/app.py` | NiceGUI desktop-framed interface (`port=8081`), wider container (`max-w-[1600px]`), task selector with fallback sandbox support, editor keybindings (`Tab` 4-space indent, `Ctrl+Z` / `Cmd+Z` tracking), vertical `Sensors` status card (Vision and Audio), struggle detection timers/triggers, tracker startup/shutdown hooks, and JSONL telemetry writer. |
 | `c_core/c_runner.py` | Locates `gcc` (checking `PATH` and fallback directories such as `C:\msys64\ucrt64\bin\gcc.exe`), compiles source code via `gcc -Wall <file>.c -o <exe>` inside an isolated `TemporaryDirectory`, captures `-Wall` warnings/errors, measures `compile_ms` and `run_ms`, and runs the executable with `stdin` and timeout protection. |
-| `c_core/tasks.py` | Defines the `CTask` dataclass, resolves `tasks/` relative to the project root, loads task folders dynamically, and performs normalized output comparison (`evaluate_task`). |
-| `modalities/vision_tracker.py` | Background webcam + MediaPipe `FaceLandmarker` (`assets/face_landmarker.task`) sampler with graceful fallback when dependencies, camera, or model file are unavailable, tracking `camera_ok`, `face_detected`, `looking_at_screen`, and `gaze_away_sec`. |
-| `tests/test_vision.py` | Standalone lifecycle and gaze-tracking check for `VisionTracker`. |
+| `c_core/tasks.py` | Defines the `CTask` dataclass and `FALLBACK_TASKS`, resolves `tasks/` relative to the project root, loads task folders dynamically (`active_tasks()`), and performs normalized output comparison (`evaluate_task`). |
+| `modalities/vision_tracker.py` | Background webcam + MediaPipe `FaceLandmarker` (`assets/face_landmarker.task`) sampler with graceful fallback when dependencies, camera, or model file are unavailable, tracking `camera_ok`, `face_detected`, `looking_at_screen`, `head_yaw`, `head_pitch`, cumulative `gaze_away_sec`, `current_gaze_away_sec`, `longest_gaze_away_sec`, and `gaze_away_streak_count`. |
+| `modalities/audio_tracker.py` | Background microphone sampler (`sounddevice` + `numpy`) with graceful fallback when audio packages or input devices are unavailable, tracking `mic_ok`, `speaking`, `rms_level`, `speech_sec`, and `silence_sec`. |
+| `tests/test_vision.py` | Standalone lifecycle and gaze/head-pose check for `VisionTracker`. |
+| `tests/test_audio.py` | Standalone lifecycle and RMS/voice-activity check for `AudioTracker`. |
 | `tasks/` | Directory containing individual task subfolders (`00_blank_sandbox`, `01_array_sum_off_by_one`, `02_integer_division_average`) defined with plain `.txt` files. |
 
 ---
 
 ## 2. Task Directory Structure (`tasks/`)
 
-Tasks are loaded in alphabetical folder order from `tasks/` without modifying Python code. Each task folder uses plain `.txt` files:
+Tasks are loaded in alphabetical folder order from `tasks/` without modifying Python code. If no valid task folders are found, the app safely falls back to `0. Blank C Sandbox` (`FALLBACK_TASKS`). Each task folder uses plain `.txt` files:
 
 ```text
 tasks/
@@ -60,7 +62,8 @@ tasks/
 ### Prerequisites
 * **Python 3.10+**
 * **GCC Compiler** (e.g., MSYS2 UCRT64 installed at `C:\msys64\ucrt64\bin\gcc.exe`, MinGW, or Dev-C++).
-* **Optional MediaPipe Face Landmarker Model:** Place `face_landmarker.task` at `assets/face_landmarker.task` for facial landmark and screen-gaze estimation (`VisionTracker` still runs with a camera fallback if the model file is absent).
+* **Microphone Input Device (Optional):** Supported via `sounddevice` (defaults to the system input device when `device=None`; degrades cleanly with `mic_ok=False` if unavailable).
+* **Optional MediaPipe Face Landmarker Model:** Place `face_landmarker.task` at `assets/face_landmarker.task` for facial landmark, head yaw/pitch, and screen-gaze estimation (`VisionTracker` still runs with a camera fallback if the model file is absent).
 
 ### Installation & Launch
 1. Install Python dependencies:
@@ -68,9 +71,10 @@ tasks/
    install.bat
    ```
    *(Runs `pip install -r requirements.txt`)*
-2. Optionally test `VisionTracker` standalone:
+2. Optionally test `VisionTracker` and `AudioTracker` standalone:
    ```cmd
    python tests/test_vision.py
+   python tests/test_audio.py
    ```
 3. Launch the workspace:
    ```cmd
@@ -82,7 +86,7 @@ tasks/
 
 ## 4. Workspace Features
 
-* **Window-Framed Layout:** Dark title bar (`C Debugging Workspace`), main left column with task prompt, sample I/O, code editor, action controls, and bottom `Compiler / Program Output` card, paired with a right-side column containing the live `Vision Sensor` status card and `Assistant / Adaptation` panel.
+* **Window-Framed Layout:** Dark title bar (`C Debugging Workspace`), main left column with task prompt, sample I/O, code editor, action controls, and bottom `Compiler / Program Output` card, paired with a right-side column containing the vertical live `Sensors` card (Vision and Audio metrics stacked line-by-line) and `Assistant / Adaptation` panel.
 * **Editor Ergonomics:**
   * Browser spellcheck, autocomplete, and autocorrect are disabled (`spellcheck="false"`) to prevent false underlines on C syntax.
   * Pressing `Tab` inserts 4 spaces without shifting focus away from the textarea.
@@ -117,7 +121,17 @@ Every interaction is appended as a single JSON object per line to `telemetry_log
 * `vision_camera_ok` (bool): Whether the webcam stream is active.
 * `face_detected` (bool): Whether a face is currently detected.
 * `looking_at_screen` (bool): Whether gaze/head pose is estimated as looking toward the screen.
+* `head_yaw` (float): Normalized horizontal head yaw offset from facial landmarks.
+* `head_pitch` (float): Normalized vertical head pitch offset from facial landmarks.
 * `gaze_away_sec` (float): Cumulative seconds spent looking away or without focus.
+* `current_gaze_away_sec` (float): Duration in seconds of the active gaze-away streak (`0.0` when looking at screen).
+* `longest_gaze_away_sec` (float): Longest gaze-away streak duration recorded so far in seconds.
+* `gaze_away_streak_count` (int): Count of gaze-away periods reaching `min_away_streak_sec`.
+* `mic_ok` (bool): Whether the audio input stream is active.
+* `speaking` (bool): Whether RMS energy meets or exceeds `speech_rms_threshold`.
+* `rms_level` (float): Latest sampled audio root-mean-square amplitude.
+* `speech_sec` (float): Cumulative seconds classified as speaking.
+* `silence_sec` (float): Cumulative seconds classified as quiet/silence.
 
 ### Event-Specific Payloads
 * `task_start`: `difficulty`
