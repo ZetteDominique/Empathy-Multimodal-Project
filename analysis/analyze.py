@@ -602,28 +602,119 @@ def generate_synthetic_dataset(out_raw_dir: Path, n_participants: int = 24, seed
     return out_raw_dir
 
 
+def _unpivot_wide_google_form(raw_df: pd.DataFrame) -> pd.DataFrame | None:
+    """Convert a wide 5-section Google Form export (with '[Block 1..3]' columns) to 1 row per (participant_id, block)."""
+    pid_col = next((c for c in raw_df.columns if "participant id" in c.lower()), None)
+    if pid_col is None:
+        return None
+    has_block_cols = any("[block 1]" in c.lower() for c in raw_df.columns)
+    if not has_block_cols:
+        return None
+
+    exp_col = next((c for c in raw_df.columns if "programming experience group" in c.lower()), None)
+    ccprog_col = next((c for c in raw_df.columns if "highest ccprog" in c.lower()), None)
+    se_col = next((c for c in raw_df.columns if "debugging confidence" in c.lower()), None)
+    pref_col = next((c for c in raw_df.columns if "prefer the most" in c.lower()), None)
+    annoy_most_col = next((c for c in raw_df.columns if "annoyed you or got in your way" in c.lower()), None)
+    q_help_col = next((c for c in raw_df.columns if "genuinely helpful" in c.lower()), None)
+    q_comp_col = next((c for c in raw_df.columns if "spoken/written emotional" in c.lower()), None)
+
+    long_rows: list[dict] = []
+    for _, row in raw_df.iterrows():
+        pid = str(row.get(pid_col, "")).strip()
+        if not pid or pid.lower() == "nan":
+            continue
+        exp_raw = str(row.get(exp_col, "")).lower() if exp_col else ""
+        form_exp = "intermediate" if exp_raw.startswith("intermediate") else ("novice" if exp_raw.startswith("novice") else None)
+        best_blk = str(row.get(pref_col, "")) if pref_col else ""
+        worst_blk = str(row.get(annoy_most_col, "")) if annoy_most_col else ""
+
+        for blk in (1, 2, 3):
+            prefix = f"[block {blk}]"
+            blk_cols = {c.lower(): row[c] for c in raw_df.columns if prefix in c.lower()}
+            if not blk_cols:
+                continue
+
+            def pick_num(substr: str) -> float | None:
+                for k, v in blk_cols.items():
+                    if substr in k:
+                        val = pd.to_numeric(v, errors="coerce")
+                        return float(val) if pd.notna(val) else None
+                return None
+
+            def pick_str(substr: str) -> str:
+                for k, v in blk_cols.items():
+                    if substr in k and pd.notna(v):
+                        return str(v).strip()
+                return ""
+
+            p1 = pick_num("supportive and understanding")
+            p2 = pick_num("felt empathetic")
+            i1 = pick_num("intrusive or distracting")
+            a1 = pick_num("annoyed me")
+            cl = pick_num("harder to focus")
+            fr = pick_num("frustrated, irritated")
+            wtc = pick_num("would want to use")
+            mc_txt = pick_str("manipulation check").lower()
+
+            pets_vals = [x for x in (p1, p2) if x is not None]
+            intr_vals = [x for x in (i1, a1) if x is not None]
+            mc_verbal = 7.0 if "emotional encouragement" in mc_txt else (1.0 if mc_txt else None)
+            mc_implicit = 7.0 if "silent visual" in mc_txt else (1.0 if mc_txt else None)
+            rank = 1 if f"block {blk}" in best_blk.lower() else (3 if f"block {blk}" in worst_blk.lower() else 2)
+
+            long_rows.append({
+                "participant_id": pid,
+                "block": blk,
+                "form_expertise": form_exp,
+                "highest_ccprog": str(row.get(ccprog_col, "")).strip() if ccprog_col else "",
+                "self_efficacy": float(pd.to_numeric(row.get(se_col), errors="coerce")) if se_col and pd.notna(pd.to_numeric(row.get(se_col), errors="coerce")) else None,
+                "pets_mean": round(float(np.mean(pets_vals)), 3) if pets_vals else None,
+                "intrusiveness_mean": round(float(np.mean(intr_vals)), 3) if intr_vals else None,
+                "annoy_direct": a1,
+                "cl_extraneous": cl,
+                "tlx_frustration": fr,
+                "wtc_1": wtc,
+                "mc_verbal": mc_verbal,
+                "mc_implicit": mc_implicit,
+                "preference_rank": rank,
+                "qual_helpful_vs_annoying": str(row.get(q_help_col, "")).strip() if q_help_col and pd.notna(row.get(q_help_col)) else "",
+                "qual_verbal_vs_visual": str(row.get(q_comp_col, "")).strip() if q_comp_col and pd.notna(row.get(q_comp_col)) else "",
+            })
+    return pd.DataFrame(long_rows) if long_rows else None
+
+
 def merge_google_forms_csv(blocks_df: pd.DataFrame, survey_csv: Path) -> pd.DataFrame:
-    """Merge exported Google Forms CSV (keyed by participant_id + block) onto behavioral block stats."""
+    """Merge exported Google Forms CSV (either wide 5-section format or long participant_id+block format)."""
     if blocks_df.empty or not survey_csv.exists():
         return blocks_df
-    sf = pd.read_csv(survey_csv)
-    sf.columns = [c.strip().lower().replace(" ", "_") for c in sf.columns]
-    if "participant_id" not in sf.columns or "block" not in sf.columns:
-        return blocks_df
-    sf["participant_id"] = sf["participant_id"].astype(str).str.strip()
-    sf["block"] = pd.to_numeric(sf["block"], errors="coerce")
-    # Compute composite means if individual Likert items are present
-    for out_col, parts in [
-        ("pets_mean", ["pets_1", "pets_2", "pets_3", "pets_4"]),
-        ("intrusiveness_mean", ["intrus_1", "intrus_2", "intrus_3", "annoy_1"]),
-    ]:
-        present = [p for p in parts if p in sf.columns]
-        if present and out_col not in sf.columns:
-            sf[out_col] = sf[present].mean(axis=1).round(3)
-    if "annoy_1" in sf.columns and "annoy_direct" not in sf.columns:
-        sf["annoy_direct"] = sf["annoy_1"]
-    merged = blocks_df.drop(columns=[c for c in sf.columns if c in blocks_df.columns and c not in ("participant_id", "block")], errors="ignore")
-    return merged.merge(sf, on=["participant_id", "block"], how="left")
+    raw_sf = pd.read_csv(survey_csv)
+    wide = _unpivot_wide_google_form(raw_sf)
+    if wide is not None:
+        sf = wide
+    else:
+        sf = raw_sf.copy()
+        sf.columns = [c.strip().lower().replace(" ", "_") for c in sf.columns]
+        if "participant_id" not in sf.columns or "block" not in sf.columns:
+            return blocks_df
+        sf["participant_id"] = sf["participant_id"].astype(str).str.strip()
+        sf["block"] = pd.to_numeric(sf["block"], errors="coerce")
+        for out_col, parts in [
+            ("pets_mean", ["pets_1", "pets_2", "pets_3", "pets_4"]),
+            ("intrusiveness_mean", ["intrus_1", "intrus_2", "intrus_3", "annoy_1"]),
+        ]:
+            present = [p for p in parts if p in sf.columns]
+            if present and out_col not in sf.columns:
+                sf[out_col] = sf[present].mean(axis=1).round(3)
+        if "annoy_1" in sf.columns and "annoy_direct" not in sf.columns:
+            sf["annoy_direct"] = sf["annoy_1"]
+
+    overlap = [c for c in sf.columns if c in blocks_df.columns and c not in ("participant_id", "block")]
+    merged = blocks_df.drop(columns=overlap, errors="ignore").merge(sf, on=["participant_id", "block"], how="left")
+    if "form_expertise" in merged.columns:
+        mask = merged["form_expertise"].isin(["novice", "intermediate"])
+        merged.loc[mask, "expertise_group"] = merged.loc[mask, "form_expertise"]
+    return merged
 
 
 def analyze(

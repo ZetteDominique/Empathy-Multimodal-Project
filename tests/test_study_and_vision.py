@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
-from analysis.analyze import analyze, generate_synthetic_dataset
+from analysis.analyze import analyze, generate_synthetic_dataset, merge_google_forms_csv
 from modalities.audio_tracker import AudioTracker
 from modalities.tts_engine import FEMALE_VOICES, cache_path_for
 from modalities.vision_tracker import VisionTracker, compute_head_pose_ratios, is_looking_at_screen
@@ -131,3 +131,57 @@ def test_analysis_pipeline_end_to_end(tmp_path: Path) -> None:
         assert p.exists() and p.stat().st_size > 1000
     assert len(res["blocks"]) == 18 * 3
     assert len(res["trials"]) == 18 * 6
+
+
+def test_wide_google_forms_csv_auto_unpivot(tmp_path: Path) -> None:
+    import pandas as pd
+
+    blocks_df = pd.DataFrame([
+        {"participant_id": "P001", "block": 1, "condition": "control", "expertise_group": "novice"},
+        {"participant_id": "P001", "block": 2, "condition": "verbal", "expertise_group": "novice"},
+        {"participant_id": "P001", "block": 3, "condition": "implicit", "expertise_group": "novice"},
+    ])
+    csv_path = tmp_path / "form_responses.csv"
+    pd.DataFrame([{
+        "Timestamp": "2026/12/03 11:00:00 PM GMT+8",
+        "Participant ID (given by the researcher, e.g., P001)": "P001",
+        "Programming Experience Group (CCPROG Series Status)": "Intermediate — Finished the full CCPROG series (completed CCPROG1, CCPROG2, and CCPROG3)",
+        "Highest CCPROG course completed so far": "Completed CCPROG3",
+        "C Debugging Confidence: I feel confident finding and fixing compiler and logic bugs in C on my own.": 6,
+        "[Block 1] The assistant seemed supportive and understanding while I was debugging.": 3,
+        "[Block 1] Overall, the assistant in this block felt empathetic.": 3,
+        "[Block 1] The assistant's feedback felt intrusive or distracting.": 2,
+        "[Block 1] The assistant's behavior annoyed me.": 2,
+        "[Block 1] The assistant made it harder to focus on reading and fixing the C code.": 2,
+        "[Block 1] How frustrated, irritated, or stressed did you feel during this block?": 3,
+        "[Block 1] I would want to use this block's assistant in my next C programming session.": 4,
+        "[Block 1] Manipulation Check: How did the system respond in this block?": "Brief neutral text hints only (no emotional encouragement, no visual code highlighting/dimming)",
+        "[Block 2] The assistant seemed supportive and understanding while I was debugging.": 4,
+        "[Block 2] Overall, the assistant in this block felt empathetic.": 4,
+        "[Block 2] The assistant's feedback felt intrusive or distracting.": 6,
+        "[Block 2] The assistant's behavior annoyed me.": 7,
+        "[Block 2] The assistant made it harder to focus on reading and fixing the C code.": 6,
+        "[Block 2] How frustrated, irritated, or stressed did you feel during this block?": 5,
+        "[Block 2] I would want to use this block's assistant in my next C programming session.": 2,
+        "[Block 2] Manipulation Check: How did the system respond in this block?": "Spoken and written emotional encouragement / sympathy",
+        "[Block 3] The assistant seemed supportive and understanding while I was debugging.": 5,
+        "[Block 3] Overall, the assistant in this block felt empathetic.": 5,
+        "[Block 3] The assistant's feedback felt intrusive or distracting.": 1,
+        "[Block 3] The assistant's behavior annoyed me.": 1,
+        "[Block 3] The assistant made it harder to focus on reading and fixing the C code.": 1,
+        "[Block 3] How frustrated, irritated, or stressed did you feel during this block?": 2,
+        "[Block 3] I would want to use this block's assistant in my next C programming session.": 7,
+        "[Block 3] Manipulation Check: How did the system respond in this block?": "Silent visual code adaptations (line highlighting, simplified error/diff, or focus dimming without chat)",
+        "Which block's assistant did you prefer the MOST overall?": "Block 3 Assistant",
+        "Which block's assistant annoyed you or got in your way the MOST?": "Block 2 Assistant",
+        "When did the assistant's response feel genuinely helpful versus annoying, distracting, or patronizing? Please explain briefly.": "Line highlight helped; voice interrupted me.",
+        "How did spoken/written emotional encouragement compare to silent visual code adaptations (highlighting broken lines & simplifying errors) for your workflow?": "Preferred silent adaptations.",
+    }]).to_csv(csv_path, index=False)
+
+    merged = merge_google_forms_csv(blocks_df, csv_path)
+    assert len(merged) == 3
+    assert all(merged["expertise_group"] == "intermediate")
+    b2 = merged[merged["block"] == 2].iloc[0]
+    b3 = merged[merged["block"] == 3].iloc[0]
+    assert b2["intrusiveness_mean"] == 6.5 and b2["mc_verbal"] == 7.0 and b2["preference_rank"] == 3
+    assert b3["intrusiveness_mean"] == 1.0 and b3["mc_implicit"] == 7.0 and b3["preference_rank"] == 1

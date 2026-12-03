@@ -16,8 +16,8 @@ tts:
 # Paste your team's Google Form URLs here (optional).
 # Supports {participant_id} and {block} placeholders for pre-filled Google Form links.
 google_forms:
-  post_block_url: ""
-  final_survey_url: ""
+  post_block_url: "https://docs.google.com/forms/d/e/1FAIpQLSd8daZX0e3UKQ6l4diYku2tY6e639eP86fIvxr1xrhMCk97UQ/viewform"
+  final_survey_url: "https://docs.google.com/forms/d/e/1FAIpQLSd8daZX0e3UKQ6l4diYku2tY6e639eP86fIvxr1xrhMCk97UQ/viewform"
 
 study:
   practice_task_id: "practice_larger"
