@@ -1,10 +1,10 @@
 """Opt-in background webcam + MediaPipe FaceLandmarker tracker.
 
 Privacy guarantees (RA 10173):
-  - Camera is never opened until explicitly started after participant opt-in.
+  - Camera is never opened until explicitly started.
   - No raw frames or video are ever written to disk or transmitted.
-  - Only derived scalar indicators (gaze on/off screen, away duration, optional
-    exploratory blendshape scores) are exposed via VisionSnapshot.
+  - Only derived scalar indicators (gaze on/off screen, away duration/streaks,
+    head yaw/pitch, optional exploratory blendshapes) are exposed via VisionSnapshot.
   - When the model or camera is unavailable, face/gaze fields report None (unknown)
     rather than fabricated True values.
 """
@@ -37,6 +37,8 @@ class VisionSnapshot:
     looking_at_screen: bool | None = None
     gaze_away_sec: float | None = None
     away_streak_sec: float | None = None
+    longest_streak_sec: float | None = None
+    streak_count: int | None = None
     brow_down_score: float | None = None
     mouth_press_score: float | None = None
     yaw_offset: float | None = None
@@ -50,10 +52,7 @@ class VisionSnapshot:
 
 
 def compute_head_pose_ratios(landmarks) -> tuple[float, float] | None:
-    """Return signed (yaw_ratio, pitch_ratio) from MediaPipe 478 face landmarks.
-
-    Landmarks: 33 left eye outer, 263 right eye outer, 1 nose tip, 10 forehead, 152 chin.
-    """
+    """Return signed (yaw_ratio, pitch_ratio) from MediaPipe 478 face landmarks."""
     if len(landmarks) <= 263:
         return None
     left_eye = landmarks[33]
@@ -86,7 +85,6 @@ def is_looking_at_screen(
 
 
 def extract_exploratory_blendshapes(detection) -> tuple[float | None, float | None]:
-    """Extract coarse brow-lowering and mouth-press scores for exploratory logging only."""
     bs_list = getattr(detection, "face_blendshapes", None)
     if not bs_list:
         return None, None
@@ -120,6 +118,8 @@ class VisionTracker:
 
         self._cum_away_sec: float = 0.0
         self._away_since: float | None = None
+        self._longest_streak_sec: float = 0.0
+        self._streak_count: int = 0
 
         self._yaw_center: float = 0.0
         self._pitch_center: float = 0.22
@@ -144,12 +144,15 @@ class VisionTracker:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._thread = None
+        with self._lock:
+            self._snapshot = VisionSnapshot()
 
     def reset(self, reset_calibration: bool = False) -> None:
-        """Reset per-task / per-session away timers (optionally also baseline calibration)."""
         with self._lock:
             self._cum_away_sec = 0.0
             self._away_since = None
+            self._longest_streak_sec = 0.0
+            self._streak_count = 0
             if reset_calibration:
                 self._yaw_center = 0.0
                 self._pitch_center = 0.22
@@ -160,6 +163,8 @@ class VisionTracker:
             if self._snapshot.model_loaded and self._snapshot.camera_ok:
                 self._snapshot.gaze_away_sec = 0.0
                 self._snapshot.away_streak_sec = 0.0
+                self._snapshot.longest_streak_sec = 0.0
+                self._snapshot.streak_count = 0
 
     def begin_calibration(self) -> None:
         with self._lock:
@@ -184,14 +189,6 @@ class VisionTracker:
                 return VisionSnapshot(
                     camera_ok=snap.camera_ok,
                     model_loaded=snap.model_loaded,
-                    face_detected=None,
-                    looking_at_screen=None,
-                    gaze_away_sec=None,
-                    away_streak_sec=None,
-                    brow_down_score=None,
-                    mouth_press_score=None,
-                    yaw_offset=None,
-                    pitch_offset=None,
                     calibrated=self._calibrated,
                     updated_at=snap.updated_at,
                     error=snap.error,
@@ -199,6 +196,7 @@ class VisionTracker:
             now = time.monotonic()
             streak = round(max(0.0, now - self._away_since), 2) if self._away_since is not None else 0.0
             total = round(self._cum_away_sec + streak, 2)
+            longest = round(max(self._longest_streak_sec, streak), 2)
             return VisionSnapshot(
                 camera_ok=snap.camera_ok,
                 model_loaded=snap.model_loaded,
@@ -206,6 +204,8 @@ class VisionTracker:
                 looking_at_screen=snap.looking_at_screen,
                 gaze_away_sec=total,
                 away_streak_sec=streak,
+                longest_streak_sec=longest,
+                streak_count=self._streak_count,
                 brow_down_score=snap.brow_down_score,
                 mouth_press_score=snap.mouth_press_score,
                 yaw_offset=snap.yaw_offset,
@@ -215,16 +215,20 @@ class VisionTracker:
                 error=snap.error,
             )
 
-    def _update_away_locked(self, looking: bool, now: float) -> tuple[float, float]:
+    def _update_away_locked(self, looking: bool, now: float) -> tuple[float, float, float, int]:
         if looking:
             if self._away_since is not None:
-                self._cum_away_sec = round(self._cum_away_sec + max(0.0, now - self._away_since), 2)
+                dur = max(0.0, now - self._away_since)
+                self._cum_away_sec = round(self._cum_away_sec + dur, 2)
+                self._longest_streak_sec = round(max(self._longest_streak_sec, dur), 2)
                 self._away_since = None
-            return self._cum_away_sec, 0.0
+            return self._cum_away_sec, 0.0, self._longest_streak_sec, self._streak_count
         if self._away_since is None:
             self._away_since = now
+            self._streak_count += 1
         streak = round(max(0.0, now - self._away_since), 2)
-        return round(self._cum_away_sec + streak, 2), streak
+        longest = round(max(self._longest_streak_sec, streak), 2)
+        return round(self._cum_away_sec + streak, 2), streak, longest, self._streak_count
 
     def _create_landmarker(self):
         if not (mp and mp_python and mp_vision and self.model_path and self.model_path.exists()):
@@ -241,29 +245,17 @@ class VisionTracker:
     def _run_loop(self) -> None:
         if cv2 is None:
             with self._lock:
-                self._snapshot = VisionSnapshot(
-                    camera_ok=False, model_loaded=False,
-                    updated_at=time.monotonic(), error="opencv-python not installed",
-                )
+                self._snapshot = VisionSnapshot(updated_at=time.monotonic(), error="opencv-python not installed")
             return
-
-        landmarker = None
         try:
             landmarker = self._create_landmarker()
         except Exception as exc:
             with self._lock:
-                self._snapshot = VisionSnapshot(
-                    camera_ok=False, model_loaded=False,
-                    updated_at=time.monotonic(), error=f"Model load failed: {exc}",
-                )
+                self._snapshot = VisionSnapshot(updated_at=time.monotonic(), error=f"Model load failed: {exc}")
             return
-
         if landmarker is None:
             with self._lock:
-                self._snapshot = VisionSnapshot(
-                    camera_ok=False, model_loaded=False,
-                    updated_at=time.monotonic(), error="face_landmarker model not configured",
-                )
+                self._snapshot = VisionSnapshot(updated_at=time.monotonic(), error="face_landmarker model not configured")
             return
 
         cap = cv2.VideoCapture(self.camera_index)
@@ -283,12 +275,10 @@ class VisionTracker:
                 loop_start = time.monotonic()
                 ok, frame = cap.read()
                 now = time.monotonic()
-
                 if not ok or frame is None:
                     with self._lock:
                         self._snapshot = VisionSnapshot(
-                            camera_ok=False, model_loaded=True,
-                            updated_at=now, error="Failed to read frame",
+                            camera_ok=False, model_loaded=True, updated_at=now, error="Failed to read frame",
                         )
                 else:
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -299,8 +289,7 @@ class VisionTracker:
 
                     face_detected = False
                     looking = False
-                    yaw = pitch = None
-                    brow = mouth = None
+                    yaw = pitch = brow = mouth = None
 
                     if detection.face_landmarks:
                         face_detected = True
@@ -313,19 +302,19 @@ class VisionTracker:
                                     self._calib_pitches.append(pitch)
                                 yc, pc = self._yaw_center, self._pitch_center
                             looking = is_looking_at_screen(yaw, pitch, yaw_center=yc, pitch_center=pc)
-                        else:
-                            looking = False
                         brow, mouth = extract_exploratory_blendshapes(detection)
 
                     with self._lock:
-                        total_away, streak_away = self._update_away_locked(looking, now)
+                        total, streak, longest, count = self._update_away_locked(looking, now)
                         self._snapshot = VisionSnapshot(
                             camera_ok=True,
                             model_loaded=True,
                             face_detected=face_detected,
                             looking_at_screen=looking,
-                            gaze_away_sec=total_away,
-                            away_streak_sec=streak_away,
+                            gaze_away_sec=total,
+                            away_streak_sec=streak,
+                            longest_streak_sec=longest,
+                            streak_count=count,
                             brow_down_score=brow,
                             mouth_press_score=mouth,
                             yaw_offset=yaw,

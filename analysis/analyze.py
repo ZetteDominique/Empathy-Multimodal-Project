@@ -584,9 +584,40 @@ def generate_synthetic_dataset(out_raw_dir: Path, n_participants: int = 24, seed
     return out_raw_dir
 
 
-def analyze(raw_dir: Path, out_dir: Path, include_demo: bool = False) -> dict:
+def merge_google_forms_csv(blocks_df: pd.DataFrame, survey_csv: Path) -> pd.DataFrame:
+    """Merge exported Google Forms CSV (keyed by participant_id + block) onto behavioral block stats."""
+    if blocks_df.empty or not survey_csv.exists():
+        return blocks_df
+    sf = pd.read_csv(survey_csv)
+    sf.columns = [c.strip().lower().replace(" ", "_") for c in sf.columns]
+    if "participant_id" not in sf.columns or "block" not in sf.columns:
+        return blocks_df
+    sf["participant_id"] = sf["participant_id"].astype(str).str.strip()
+    sf["block"] = pd.to_numeric(sf["block"], errors="coerce")
+    # Compute composite means if individual Likert items are present
+    for out_col, parts in [
+        ("pets_mean", ["pets_1", "pets_2", "pets_3", "pets_4"]),
+        ("intrusiveness_mean", ["intrus_1", "intrus_2", "intrus_3", "annoy_1"]),
+    ]:
+        present = [p for p in parts if p in sf.columns]
+        if present and out_col not in sf.columns:
+            sf[out_col] = sf[present].mean(axis=1).round(3)
+    if "annoy_1" in sf.columns and "annoy_direct" not in sf.columns:
+        sf["annoy_direct"] = sf["annoy_1"]
+    merged = blocks_df.drop(columns=[c for c in sf.columns if c in blocks_df.columns and c not in ("participant_id", "block")], errors="ignore")
+    return merged.merge(sf, on=["participant_id", "block"], how="left")
+
+
+def analyze(
+    raw_dir: Path,
+    out_dir: Path,
+    include_demo: bool = False,
+    survey_csv: Path | None = None,
+) -> dict:
     records = load_jsonl_files(raw_dir, include_demo=include_demo)
     trials_df, blocks_df, interv_df = build_tables(records)
+    if survey_csv is not None:
+        blocks_df = merge_google_forms_csv(blocks_df, survey_csv)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     trials_df.to_csv(out_dir / "trials.csv", index=False)
@@ -603,6 +634,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze EMPATHY study JSONL telemetry logs.")
     parser.add_argument("--input-dir", type=Path, default=DEFAULT_RAW_DIR)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument("--survey-csv", type=Path, default=None,
+                        help="Optional Google Forms CSV export (with participant_id and block columns) to merge.")
     parser.add_argument("--include-demo", action="store_true")
     parser.add_argument("--demo-synthetic", type=int, default=0,
                         help="Generate N synthetic participants into data/synthetic_test and analyze them.")
@@ -617,7 +650,7 @@ def main() -> None:
         print(f"\nSynthetic CSVs & plots written to: {syn_out}")
         return
 
-    res = analyze(args.input_dir, args.out_dir, include_demo=args.include_demo)
+    res = analyze(args.input_dir, args.out_dir, include_demo=args.include_demo, survey_csv=args.survey_csv)
     print(res["report"])
     print(f"\nOutputs written to: {args.out_dir}")
     for p in res["plots"]:

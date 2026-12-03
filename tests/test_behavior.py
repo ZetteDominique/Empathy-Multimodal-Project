@@ -38,8 +38,24 @@ def test_jadud_error_quotient_exact_weights() -> None:
     assert compute_error_quotient(fixed) == 0.0
 
 
+def test_per_error_severity_escalation_and_short_cooldown() -> None:
+    bm = BehaviorMonitor()  # default: fail_streak_threshold=1, cooldown=3s
+    bm.reset_task(now=0.0, focus_line=9)
+
+    d1 = bm.record_run(now=10.0, outcome="compile_error", compiled=False, error_type="missing_semicolon", target_line=6)
+    assert d1.should_intervene and d1.severity == 1
+
+    # Spam click 1s later -> suppressed by 3s anti-spam cooldown
+    d_spam = bm.record_run(now=11.0, outcome="compile_error", compiled=False, error_type="missing_semicolon", target_line=6)
+    assert d_spam.detected and not d_spam.should_intervene and d_spam.suppressed_reason == "cooldown"
+
+    # Next error 5s later -> fires at Severity 2 or 3
+    d2 = bm.record_run(now=16.0, outcome="compile_error", compiled=False, error_type="missing_semicolon", target_line=6)
+    assert d2.should_intervene and d2.severity == 3
+
+
 def test_guaranteed_first_failure_cooldown_and_cap() -> None:
-    bm = BehaviorMonitor({"scheduler": {"cooldown_sec": 45.0, "max_interventions_per_task": 2, "guaranteed_first_failure": True}})
+    bm = BehaviorMonitor({"fail_streak_threshold": 2, "scheduler": {"cooldown_sec": 45.0, "max_interventions_per_task": 2, "guaranteed_first_failure": True}})
     bm.reset_task(now=0.0, focus_line=9)
 
     # First failure triggers guaranteed_first_error at severity 1
@@ -51,7 +67,7 @@ def test_guaranteed_first_failure_cooldown_and_cap() -> None:
     d2 = bm.record_run(now=20.0, outcome="compile_error", compiled=False, error_type="missing_semicolon", target_line=6)
     assert d2.detected and not d2.should_intervene and d2.suppressed_reason == "cooldown"
 
-    # Third failure after cooldown -> fires at severity 3 (same error streak >= 2 & fail_streak >= 3)
+    # Third failure after cooldown -> fires at severity 3
     d3 = bm.record_run(now=70.0, outcome="compile_error", compiled=False, error_type="missing_semicolon", target_line=6)
     assert d3.detected and d3.should_intervene and d3.trigger == "fail_streak" and d3.severity == 3
 

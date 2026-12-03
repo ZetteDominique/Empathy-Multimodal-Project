@@ -1,27 +1,23 @@
-"""NiceGUI web application: blinded participant study flow, live demo mode, and /admin console."""
-from pathlib import Path
+"""NiceGUI C Debugging Workspace: direct workbench, blinded study sessions, live sensors, TTS, and /admin."""
+import json
 import os
+from pathlib import Path
 import time
 from nicegui import app, run, ui
 
+from analysis.analyze import build_tables, load_jsonl_files
 from c_core.c_runner import compile_and_test
 from c_core.gcc_explainer import explain_result
 from c_core.tasks import TASKS
+from modalities.audio_tracker import AudioTracker
 from modalities.behavior import StruggleDecision
 from modalities.vision_tracker import VisionTracker
-from study.questionnaires import (
-    BLOCK_SURVEY_SECTIONS,
-    CONDITION_DEBRIEF_LABELS,
-    CONSENT_SECTIONS,
-    COURSE_LEVEL_OPTIONS,
-    PRETEST_ITEMS,
-    SAM_ITEMS,
-    SELF_EFFICACY_ITEMS,
-)
 from study.session import (
+    CONDITION_DEBRIEF_LABELS,
     RAW_DIR,
     SessionManager,
     SessionState,
+    format_google_form_url,
     get_admin_key,
     get_git_commit,
     load_config,
@@ -44,6 +40,13 @@ VISION_TRACKER = VisionTracker(
     enable_blendshapes=bool(vision_cfg.get("enable_blendshapes", True)),
 )
 
+audio_cfg = CFG.get("audio", {})
+AUDIO_TRACKER = AudioTracker(
+    sample_rate=int(audio_cfg.get("sample_rate", 16000)),
+    block_duration_sec=float(audio_cfg.get("block_duration_sec", 0.20)),
+    rms_speech_threshold=float(audio_cfg.get("rms_speech_threshold", 0.015)),
+)
+
 
 def _format_mmss(sec: int) -> str:
     m, s = divmod(max(0, int(sec)), 60)
@@ -51,348 +54,87 @@ def _format_mmss(sec: int) -> str:
 
 
 def _vision_snap_for(session: SessionState):
-    if not session.consent_webcam:
+    if not session.use_vision:
         return None
     return VISION_TRACKER.get_snapshot()
 
 
-def _format_vision_badge(session: SessionState) -> tuple[str, str]:
-    if not session.consent_webcam:
-        return "Camera: Off", "text-xs px-2.5 py-1 rounded-full bg-slate-700 text-slate-300"
-    snap = VISION_TRACKER.get_snapshot()
-    if not snap.camera_ok:
-        return "Camera: Unavailable", "text-xs px-2.5 py-1 rounded-full bg-rose-900/70 text-rose-200"
-    if not snap.model_loaded:
-        return "Camera: Model Missing", "text-xs px-2.5 py-1 rounded-full bg-amber-900/70 text-amber-200"
-    if snap.face_detected is False:
-        return "Cam: No Face", "text-xs px-2.5 py-1 rounded-full bg-amber-900/70 text-amber-200"
-    if snap.looking_at_screen is True:
-        return "Cam: Active · On Screen", "text-xs px-2.5 py-1 rounded-full bg-emerald-900/70 text-emerald-200"
-    return "Cam: Active · Looking Away", "text-xs px-2.5 py-1 rounded-full bg-amber-900/70 text-amber-200"
+def _audio_snap_for(session: SessionState):
+    if not session.use_audio:
+        return None
+    return AUDIO_TRACKER.get_snapshot()
 
 
-def _likert_radio(store: dict, key: str, low: str = "1", high: str = "7") -> None:
-    with ui.column().classes("w-full gap-0.5"):
-        with ui.row().classes("w-full items-center justify-between text-[11px] text-slate-500"):
-            ui.label(low)
-            ui.label(high)
-        r = ui.radio({i: str(i) for i in range(1, 8)}, value=store.get(key)).props("inline dense").classes("w-full justify-between")
-        r.on_value_change(lambda e, k=key: store.__setitem__(k, int(e.value)) if e.value is not None else None)
+def _tts_speak(text: str) -> None:
+    ui.run_javascript(f"window.EmpathyTTS && window.EmpathyTTS.speak({json.dumps(text)});")
+
+
+def _tts_stop() -> None:
+    ui.run_javascript("window.EmpathyTTS && window.EmpathyTTS.stop();")
+
+
+def _sync_hardware(session: SessionState) -> None:
+    if session.use_vision and not VISION_TRACKER.running:
+        VISION_TRACKER.start()
+    if session.use_audio and not AUDIO_TRACKER.running:
+        AUDIO_TRACKER.start()
 
 
 # ---------------------------------------------------------------------------
-# Participant Stage Renderers
+# Blinded Study Checkpoints (External Google Forms — no in-app surveys)
 # ---------------------------------------------------------------------------
 
-def _render_landing() -> None:
-    with ui.card().classes("w-full max-w-lg mt-12 p-6 border border-slate-200 shadow-md rounded-xl bg-white"):
-        ui.label("C Debugging Study Workspace").classes("text-xl font-bold text-slate-800")
+def _render_block_break(session: SessionState, refresh) -> None:
+    _tts_stop()
+    block_num = session.block_idx + 1
+    form_url = format_google_form_url(CFG, "post_block_url", session.participant_id, block=block_num)
+    is_last = (session.block_idx + 1) >= len(session.condition_order)
+
+    with ui.card().classes("w-full max-w-xl my-12 p-6 border border-slate-200 shadow-md rounded-xl bg-white gap-4"):
+        ui.label(f"Block {block_num} of 3 Complete!").classes("text-2xl font-bold text-emerald-700")
+        with ui.row().classes("gap-3 flex-wrap"):
+            ui.label(f"Participant ID: {session.participant_id}").classes(
+                "text-xs font-mono px-2.5 py-1 rounded bg-slate-100 text-slate-800 border border-slate-200"
+            )
+            ui.label(f"Completed: Block {block_num}").classes(
+                "text-xs font-mono px-2.5 py-1 rounded bg-slate-100 text-slate-800 border border-slate-200"
+            )
+
         ui.label(
-            "Enter the Session Code given to you by the researcher to start or resume your session."
-        ).classes("text-sm text-slate-600 mt-1")
+            f"Please complete the Block {block_num} Google Form survey before continuing. "
+            "Use the Participant ID and Block number shown above."
+        ).classes("text-sm text-slate-600 leading-relaxed")
 
-        code_input = ui.input(label="Session Code").classes("w-full mt-4").props("outlined")
-
-        def join() -> None:
-            sid = (code_input.value or "").strip()
-            if not sid or MANAGER.get(sid) is None:
-                ui.notify("Session code not found. Please check with the researcher.", type="negative")
-                return
-            app.storage.user["session_id"] = sid
-            ui.navigate.to(f"/?sid={sid}")
-
-        ui.button("Join Session", on_click=join, color="primary").classes("w-full mt-3")
-        ui.separator().classes("my-4")
-        with ui.row().classes("w-full justify-between text-xs"):
-            ui.link("Researcher Console (/admin)", "/admin").classes("text-slate-500 hover:text-slate-800")
-            ui.link("Open Live Demo Mode", "/?demo=1").classes("text-indigo-600 hover:text-indigo-800 font-medium")
-
-
-def _render_consent(session: SessionState, refresh) -> None:
-    with ui.card().classes("w-full max-w-3xl my-6 p-6 border border-slate-200 shadow-md rounded-xl bg-white"):
-        ui.label("Informed Consent").classes("text-2xl font-bold text-slate-800")
-        ui.label(f"Participant ID: {session.participant_id}").classes("text-xs font-mono text-slate-500 mb-3")
-
-        for heading, body in CONSENT_SECTIONS:
-            with ui.column().classes("w-full gap-0.5 mb-3"):
-                ui.label(heading).classes("text-sm font-semibold text-slate-800")
-                ui.label(body).classes("text-sm text-slate-600 leading-relaxed")
-
-        ui.separator().classes("my-3")
-        agree_cb = ui.checkbox(
-            "I have read the information above, understand my rights under RA 10173, and voluntarily agree to participate."
-        ).classes("text-sm font-medium text-slate-800")
-        cam_cb = ui.checkbox(
-            "Optional: I allow local webcam gaze estimation (no video/images are ever stored; derived numbers only)."
-        ).classes("text-sm text-slate-700")
+        if form_url:
+            ui.link(f"Open Block {block_num} Google Form ↗", form_url, new_tab=True).classes(
+                "inline-block text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 "
+                "px-4 py-2 rounded-lg text-center no-underline"
+            )
 
         def proceed() -> None:
-            if not agree_cb.value:
-                ui.notify("Please check the consent box to continue.", type="warning")
-                return
-            session.consent_data = True
-            session.consent_webcam = bool(cam_cb.value)
-            if session.consent_webcam:
-                VISION_TRACKER.start()
-                VISION_TRACKER.reset(reset_calibration=True)
-            session.log(
-                "consent",
-                vision_snap=_vision_snap_for(session),
-                consent_data=True,
-                consent_webcam=session.consent_webcam,
-            )
-            session.stage = "pretest"
-            refresh()
-
-        ui.button("Continue to Background & Pre-Test", on_click=proceed, color="primary").classes("mt-4")
-
-
-def _render_pretest(session: SessionState, refresh) -> None:
-    answers: dict[str, str] = {}
-    se_answers: dict[str, int] = {}
-
-    with ui.card().classes("w-full max-w-3xl my-6 p-6 border border-slate-200 shadow-md rounded-xl bg-white gap-4"):
-        ui.label("Background & Quick C Pre-Test").classes("text-2xl font-bold text-slate-800")
-        ui.label(
-            "Answer honestly without external references. This helps us group responses by C programming background."
-        ).classes("text-sm text-slate-600")
-
-        ui.label("1. Programming Background").classes("text-base font-semibold text-slate-800 mt-2")
-        course_sel = ui.select(COURSE_LEVEL_OPTIONS, label="Current C Course / Background").classes("w-full").props("outlined")
-        years_num = ui.number(label="Approximate years of programming experience (e.g. 0.5, 2)", value=0.5, min=0, max=20, step=0.5).classes("w-full").props("outlined")
-
-        ui.label("2. C Debugging Confidence (1 = Strongly Disagree, 7 = Strongly Agree)").classes("text-base font-semibold text-slate-800 mt-3")
-        for item in SELF_EFFICACY_ITEMS:
-            with ui.column().classes("w-full bg-slate-50 p-3 rounded border border-slate-200 gap-1"):
-                ui.label(item["text"]).classes("text-sm text-slate-800")
-                _likert_radio(se_answers, item["id"], "1 — Disagree", "7 — Agree")
-
-        ui.label("3. Short C Knowledge Check (6 items)").classes("text-base font-semibold text-slate-800 mt-3")
-        for item in PRETEST_ITEMS:
-            with ui.column().classes("w-full bg-slate-50 p-3 rounded border border-slate-200 gap-1"):
-                ui.markdown(item["prompt"]).classes("text-sm text-slate-800")
-                r = ui.radio(item["options"]).props("dense")
-                r.on_value_change(lambda e, pid=item["id"]: answers.__setitem__(pid, e.value) if e.value else None)
-
-        def submit() -> None:
-            if not course_sel.value:
-                ui.notify("Please select your C course / background.", type="warning")
-                return
-            if len(se_answers) < len(SELF_EFFICACY_ITEMS):
-                ui.notify("Please answer all 3 confidence ratings.", type="warning")
-                return
-            if len(answers) < len(PRETEST_ITEMS):
-                ui.notify("Please answer all 6 C knowledge items.", type="warning")
-                return
-            session.submit_pretest(
-                answers=answers,
-                course_level=str(course_sel.value),
-                years_coding=float(years_num.value or 0.0),
-                self_efficacy=se_answers,
-                counter=MANAGER.counter,
-                vision_snap=_vision_snap_for(session),
-            )
-            refresh()
-
-        ui.button("Submit & Continue", on_click=submit, color="primary").classes("mt-4")
-
-
-def _render_calibration(session: SessionState, refresh, timers: list) -> None:
-    calib_sec = float(CFG.get("vision", {}).get("calibration_sec", 5.0))
-    VISION_TRACKER.start()
-    VISION_TRACKER.begin_calibration()
-    start_t = time.monotonic()
-    done = {"flag": False}
-
-    with ui.card().classes("w-full max-w-xl my-10 p-6 border border-slate-200 shadow-md rounded-xl bg-white items-center text-center gap-4"):
-        ui.label("Quick Webcam Calibration (5 seconds)").classes("text-xl font-bold text-slate-800")
-        ui.label(
-            "Please sit comfortably and look directly at the center of this screen. "
-            "No images or video are recorded."
-        ).classes("text-sm text-slate-600")
-
-        status_lbl = ui.label("Initializing camera...").classes("text-sm font-mono text-slate-700")
-        bar = ui.linear_progress(value=0.0, show_value=False).classes("w-full")
-
-        with ui.row().classes("gap-3 mt-2"):
-            cont_btn = ui.button(
-                "Continue to Practice Task",
-                color="primary",
-                on_click=lambda: (session.finish_calibration(_vision_snap_for(session), skipped=False), refresh()),
-            )
-            cont_btn.disable()
-            ui.button(
-                "Skip Calibration",
-                on_click=lambda: (
-                    VISION_TRACKER.finish_calibration(),
-                    session.finish_calibration(_vision_snap_for(session), skipped=True),
-                    refresh(),
-                ),
-            ).props("outline")
-
-    def tick() -> None:
-        if done["flag"]:
-            return
-        elapsed = time.monotonic() - start_t
-        bar.set_value(min(1.0, elapsed / max(0.5, calib_sec)))
-        snap = VISION_TRACKER.get_snapshot()
-        if not snap.camera_ok:
-            status_lbl.set_text(f"Camera unavailable ({snap.error or 'offline'}) — you may click Skip Calibration.")
-        elif snap.face_detected:
-            status_lbl.set_text(f"Face detected — keep looking at the screen ({max(0.0, calib_sec - elapsed):.1f}s)")
-        else:
-            status_lbl.set_text("Looking for face... center yourself in front of the camera.")
-        if elapsed >= calib_sec:
-            done["flag"] = True
-            ok = VISION_TRACKER.finish_calibration()
-            VISION_TRACKER.reset(reset_calibration=False)
-            status_lbl.set_text(
-                "Calibration complete!" if ok else "Calibration finished (camera fallback active)."
-            )
-            cont_btn.enable()
-
-    timers.append(ui.timer(0.25, tick))
-
-
-def _render_block_intro(session: SessionState, refresh) -> None:
-    block_num = session.block_idx + 1
-    pre_sam: dict[str, int] = {}
-
-    with ui.card().classes("w-full max-w-2xl my-8 p-6 border border-slate-200 shadow-md rounded-xl bg-white gap-4"):
-        ui.label(f"Block {block_num} of 3").classes("text-2xl font-bold text-slate-800")
-        ui.label(
-            f"You are about to begin Block {block_num}. It has 2 short C debugging tasks (up to "
-            f"{session.time_limit_sec() // 60} minutes each). Please work without external websites or AI tools."
-        ).classes("text-sm text-slate-600 leading-relaxed")
-        ui.label(
-            "An assistant is active during this block. You can mute or unmute it at any time using the toolbar button."
-        ).classes("text-sm text-slate-600")
-
-        ui.separator()
-        ui.label("Quick Mood Check Before Starting").classes("text-base font-semibold text-slate-800")
-        for item in SAM_ITEMS:
-            with ui.column().classes("w-full bg-slate-50 p-3 rounded border border-slate-200 gap-1"):
-                ui.label(item["text"]).classes("text-sm text-slate-800")
-                _likert_radio(pre_sam, item["id"], item["low"], item["high"])
-
-        def start_blk() -> None:
-            if len(pre_sam) < len(SAM_ITEMS):
-                ui.notify("Please complete both mood ratings first.", type="warning")
-                return
-            if session.consent_webcam:
+            if session.use_vision:
                 VISION_TRACKER.reset(reset_calibration=False)
-            session.start_block_after_intro(pre_sam, vision_snap=_vision_snap_for(session))
+            if session.use_audio:
+                AUDIO_TRACKER.reset()
+            session.continue_after_block_break(_vision_snap_for(session), _audio_snap_for(session))
             refresh()
 
-        ui.button(f"Start Block {block_num}", on_click=start_blk, color="primary").classes("mt-2")
-
-
-def _render_task_check(session: SessionState, refresh) -> None:
-    rating = {"val": None}
-    banner = (
-        "Task Solved!" if session.task_solved
-        else ("Time Limit Reached" if session.task_timed_out else "Task Skipped")
-    )
-    badge_cls = "text-emerald-700" if session.task_solved else "text-amber-700"
-
-    with ui.card().classes("w-full max-w-xl my-10 p-6 border border-slate-200 shadow-md rounded-xl bg-white gap-4"):
-        ui.label(banner).classes(f"text-xl font-bold {badge_cls}")
-        ui.label("Quick check before moving on:").classes("text-sm text-slate-600")
-        with ui.column().classes("w-full bg-slate-50 p-4 rounded border border-slate-200 gap-2"):
-            ui.label("How frustrated did you feel during the task you just finished?").classes("text-sm font-medium text-slate-800")
-            _likert_radio(rating, "val", "1 — Not at all", "7 — Extremely")
-
-        def submit() -> None:
-            if rating["val"] is None:
-                ui.notify("Please select a rating from 1 to 7.", type="warning")
-                return
-            session.submit_task_check(int(rating["val"]), vision_snap=_vision_snap_for(session))
-            refresh()
-
-        ui.button("Continue", on_click=submit, color="primary").classes("mt-2")
-
-
-def _render_block_survey(session: SessionState, refresh) -> None:
-    block_num = session.block_idx + 1
-    responses: dict[str, int] = {}
-    expected_ids = [it["id"] for sec in BLOCK_SURVEY_SECTIONS for it in sec["items"]]
-
-    with ui.card().classes("w-full max-w-3xl my-6 p-6 border border-slate-200 shadow-md rounded-xl bg-white gap-4"):
-        ui.label(f"Block {block_num} Questionnaire").classes("text-2xl font-bold text-slate-800")
-        ui.label(
-            f"Please rate your experience with the Block {block_num} assistant and debugging tasks."
-        ).classes("text-sm text-slate-600")
-
-        for sec in BLOCK_SURVEY_SECTIONS:
-            ui.separator().classes("my-1")
-            ui.label(sec["title"]).classes("text-base font-semibold text-slate-800")
-            for item in sec["items"]:
-                with ui.column().classes("w-full bg-slate-50 p-3 rounded border border-slate-200 gap-1"):
-                    ui.label(item["text"]).classes("text-sm text-slate-800")
-                    _likert_radio(responses, item["id"], sec["scale_low"], sec["scale_high"])
-
-        comment_box = ui.textarea(
-            label=f"Optional: Any quick thoughts on the Block {block_num} assistant?"
-        ).classes("w-full mt-2").props("outlined rows=2")
-
-        def submit() -> None:
-            missing = [k for k in expected_ids if k not in responses]
-            if missing:
-                ui.notify(f"Please answer all rating items ({len(missing)} remaining).", type="warning")
-                return
-            session.submit_block_survey(responses, comment=comment_box.value or "", vision_snap=_vision_snap_for(session))
-            refresh()
-
-        ui.button("Submit Block Questionnaire", on_click=submit, color="primary").classes("mt-3")
-
-
-def _render_final_ranking(session: SessionState, refresh) -> None:
-    opts = {
-        "block_1": "Block 1 Assistant",
-        "block_2": "Block 2 Assistant",
-        "block_3": "Block 3 Assistant",
-    }
-    with ui.card().classes("w-full max-w-2xl my-8 p-6 border border-slate-200 shadow-md rounded-xl bg-white gap-4"):
-        ui.label("Final Preference & Feedback").classes("text-2xl font-bold text-slate-800")
-        ui.label(
-            "Rank the three assistants you experienced from 1st (Most Preferred) to 3rd (Least Preferred)."
-        ).classes("text-sm text-slate-600")
-
-        r1 = ui.select(opts, label="1st Choice (Most Preferred)").classes("w-full").props("outlined")
-        r2 = ui.select(opts, label="2nd Choice").classes("w-full").props("outlined")
-        r3 = ui.select(opts, label="3rd Choice (Least Preferred)").classes("w-full").props("outlined")
-
-        best_why = ui.textarea(label="Which assistant helped you most, and why?").classes("w-full").props("outlined rows=3")
-        annoy_why = ui.textarea(label="Which assistant annoyed you or got in your way most, and why?").classes("w-full").props("outlined rows=3")
-
-        def submit() -> None:
-            vals = [r1.value, r2.value, r3.value]
-            if any(v is None for v in vals) or len(set(vals)) != 3:
-                ui.notify("Please assign each of Block 1, Block 2, and Block 3 to a distinct rank.", type="warning")
-                return
-            session.submit_final_ranking(
-                ranking={"rank_1": r1.value, "rank_2": r2.value, "rank_3": r3.value},
-                best_why=best_why.value or "",
-                annoy_why=annoy_why.value or "",
-                vision_snap=_vision_snap_for(session),
-            )
-            refresh()
-
-        ui.button("Complete Study", on_click=submit, color="primary").classes("mt-3")
+        btn_label = "Finish Study & View Debrief →" if is_last else f"I Submitted the Form — Start Block {block_num + 1} →"
+        ui.button(btn_label, on_click=proceed, color="primary").classes("mt-2")
 
 
 def _render_debrief(session: SessionState) -> None:
-    if session.consent_webcam and VISION_TRACKER.running:
-        VISION_TRACKER.stop()
+    _tts_stop()
+    final_url = format_google_form_url(CFG, "final_survey_url", session.participant_id, block=3)
 
-    with ui.card().classes("w-full max-w-2xl my-8 p-6 border border-slate-200 shadow-md rounded-xl bg-white gap-4"):
-        ui.label("Thank You — Study Debrief").classes("text-2xl font-bold text-emerald-700")
-        ui.label(f"Participant ID: {session.participant_id}  ·  Session saved.").classes("text-xs font-mono text-slate-500")
+    with ui.card().classes("w-full max-w-2xl my-10 p-6 border border-slate-200 shadow-md rounded-xl bg-white gap-4"):
+        ui.label("Thank You — Study Complete").classes("text-2xl font-bold text-emerald-700")
+        ui.label(f"Participant ID: {session.participant_id}  ·  Telemetry saved.").classes("text-xs font-mono text-slate-500")
         ui.label(
             "This study investigates 'When Empathy Annoys': whether explicit verbal sympathy "
-            "(pep talks when you struggle) helps novice C learners while feeling intrusive or annoying "
-            "to more experienced learners, compared to implicit readability adaptations (silently "
-            "highlighting broken lines, simplifying compiler output, and dimming surrounding code)."
+            "(spoken & written encouragement during debugging) helps novice C learners while feeling "
+            "intrusive to more experienced learners, compared to implicit readability adaptations "
+            "(silently highlighting broken lines, simplifying compiler output, and focus dimming)."
         ).classes("text-sm text-slate-700 leading-relaxed")
 
         ui.label("Conditions You Experienced:").classes("text-sm font-semibold text-slate-800 mt-1")
@@ -400,17 +142,24 @@ def _render_debrief(session: SessionState) -> None:
             for i, cond in enumerate(session.condition_order, start=1):
                 ui.label(f"Block {i}: {CONDITION_DEBRIEF_LABELS.get(cond, cond)}").classes("text-sm text-slate-700")
 
+        if final_url:
+            ui.link("Open Final Ranking Google Form ↗", final_url, new_tab=True).classes(
+                "inline-block text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 "
+                "px-4 py-2 rounded-lg text-center no-underline w-fit"
+            )
+
         ui.label(
-            "Your data is stored under your pseudonymous Participant ID only. If you have any questions "
-            "or wish to withdraw your data, please let the researcher know right now."
+            "Your behavioral telemetry is saved under your pseudonymous Participant ID only. "
+            "No camera video or microphone audio was recorded."
         ).classes("text-xs text-slate-500 mt-2")
 
 
 # ---------------------------------------------------------------------------
-# Main Coding Workspace (Practice, Study Task, and Live Demo Mode)
+# Main Coding Workspace (Direct / Demo Workbench AND Blinded Study Blocks)
 # ---------------------------------------------------------------------------
 
 def _render_workspace(session: SessionState, refresh, timers: list) -> None:
+    _sync_hardware(session)
     session.start_current_task(force=False)
     task = session.current_task()
     if task is None:
@@ -422,8 +171,14 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
     assistant_name = CFG.get("app", {}).get("assistant_name", "Debbie")
     client_tag = f"ed_{session.session_id}_{int(time.time() * 1000) % 100000}"
 
-    # References updated dynamically by run/intervention handlers
-    refs: dict = {"editor": None, "focus_chrome": [], "right_col": None, "output_box": None, "chat_box": None}
+    refs: dict = {
+        "editor": None,
+        "focus_chrome": [],
+        "right_col": None,
+        "output_box": None,
+        "chat_box": None,
+        "focus_banner": None,
+    }
 
     def apply_focus_mode_chrome(level: int) -> None:
         in_focus = (cond == "implicit") and (level >= 3) and (not session.behavior.muted)
@@ -431,7 +186,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             el.set_visibility(not in_focus)
         if refs["right_col"] is not None and cond == "implicit":
             refs["right_col"].set_visibility(not in_focus)
-        if refs.get("focus_banner") is not None:
+        if refs["focus_banner"] is not None:
             refs["focus_banner"].set_visibility(in_focus)
 
     def render_output_panel() -> None:
@@ -443,9 +198,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         exp = session.last_explanation
         with box:
             if res is None:
-                ui.label("Click 'Compile & Run' (or press Ctrl+Enter) to test your code.").classes(
-                    "text-sm text-slate-500 font-mono"
-                )
+                ui.label("Ready.").classes("text-sm text-slate-600 font-mono")
                 return
 
             outcome = res["outcome"]
@@ -470,7 +223,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 ui.label(tag_txt).classes(f"text-xs font-bold px-2.5 py-0.5 rounded border {tag_cls}")
                 ui.label(f"{test_summary}  ·  {timing}").classes("text-xs font-mono text-slate-500")
 
-            # Implicit Readability Adaptation (Severity >= 2): simplified plain-language error + diff
+            # Implicit Readability Adaptation (Severity >= 2): plain-language error + character diff
             show_simplified = (
                 cond == "implicit"
                 and session.active_adaptation_level >= 2
@@ -486,7 +239,6 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     if outcome == "mismatch" and failed.get("visible") and failed.get("expected") is not None:
                         ui.html(build_diff_html(failed["expected"], failed.get("actual", "")), sanitize=False).classes("w-full")
 
-            # Build raw text output
             raw_parts: list[str] = []
             if res["compile_output"]:
                 heading = "[Compiler Output]" if not res["compiled"] else "[-Wall Warnings]"
@@ -522,7 +274,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         with box:
             if session.behavior.muted:
                 ui.label(
-                    "Assistant is muted for this block. Click 'Unmute Assistant' in the top bar to re-enable."
+                    "Assistant is muted. Click 'Unmute Assistant' in the top bar to re-enable."
                 ).classes("text-xs text-slate-500 italic")
                 return
             visible_msgs = [m for m in session.chat_history if not m.get("dismissed")]
@@ -535,31 +287,42 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     with ui.row().classes("w-full items-center justify-between"):
                         ui.label(assistant_name).classes("text-xs font-semibold text-slate-700")
                         if is_latest:
-                            def dismiss(m=msg) -> None:
-                                m["dismissed"] = True
-                                lat_ms = (
-                                    int((time.monotonic() - m["shown_mono"]) * 1000)
-                                    if m.get("shown_mono")
-                                    else None
-                                )
-                                session.log(
-                                    "intervention_dismissed",
-                                    vision_snap=_vision_snap_for(session),
-                                    message_id=m.get("id"),
-                                    dismiss_latency_ms=lat_ms,
-                                )
-                                render_assistant_panel()
+                            with ui.row().classes("items-center gap-1"):
+                                if cond == "verbal" and session.tts_enabled:
+                                    ui.button(
+                                        icon="volume_up",
+                                        on_click=lambda t=msg["text"]: _tts_speak(t),
+                                    ).props("flat dense round size=xs color=primary").tooltip("Replay voice")
 
-                            ui.button("Dismiss", on_click=dismiss).props("flat dense size=xs color=grey")
+                                def dismiss(m=msg) -> None:
+                                    _tts_stop()
+                                    m["dismissed"] = True
+                                    lat_ms = (
+                                        int((time.monotonic() - m["shown_mono"]) * 1000)
+                                        if m.get("shown_mono")
+                                        else None
+                                    )
+                                    session.log(
+                                        "intervention_dismissed",
+                                        vision_snap=_vision_snap_for(session),
+                                        audio_snap=_audio_snap_for(session),
+                                        message_id=m.get("id"),
+                                        dismiss_latency_ms=lat_ms,
+                                    )
+                                    render_assistant_panel()
+
+                                ui.button("Dismiss", on_click=dismiss).props("flat dense size=xs color=grey")
                     ui.label(msg["text"]).classes("text-sm text-slate-800 leading-relaxed")
 
     def deliver_decision(decision: StruggleDecision, run_result: dict | None = None, explanation=None) -> None:
         if not decision.detected:
             return
-        snap = _vision_snap_for(session)
+        v_snap = _vision_snap_for(session)
+        a_snap = _audio_snap_for(session)
         session.log(
             "struggle_detected",
-            vision_snap=snap,
+            vision_snap=v_snap,
+            audio_snap=a_snap,
             trigger=decision.trigger,
             severity=decision.severity,
             target_line=decision.target_line,
@@ -582,18 +345,26 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 "shown_mono": now,
                 "dismissed": False,
             })
+            # Speak aloud ONLY in Verbal Sympathy mode (Control is neutral written text)
+            spoke_tts = False
+            if outcome.condition == "verbal" and session.tts_enabled and not session.behavior.muted:
+                _tts_speak(outcome.message_text)
+                spoke_tts = True
             session.log(
                 "intervention_shown",
-                vision_snap=snap,
+                vision_snap=v_snap,
+                audio_snap=a_snap,
                 trigger=outcome.trigger,
                 severity=outcome.severity,
                 target_line=outcome.target_line,
                 message_id=outcome.message_id,
                 message_text=outcome.message_text,
+                spoke_tts=spoke_tts,
                 adaptation_level=0,
             )
             render_assistant_panel()
         elif outcome.condition == "implicit":
+            _tts_stop()
             session.active_adaptation_level = outcome.adaptation_level
             session.active_highlight_line = outcome.target_line
             session.last_intervention_id = f"implicit:L{outcome.adaptation_level}"
@@ -603,11 +374,13 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             render_output_panel()
             session.log(
                 "intervention_shown",
-                vision_snap=snap,
+                vision_snap=v_snap,
+                audio_snap=a_snap,
                 trigger=outcome.trigger,
                 severity=outcome.severity,
                 target_line=outcome.target_line,
                 message_id=None,
+                spoke_tts=False,
                 adaptation_level=outcome.adaptation_level,
             )
 
@@ -619,7 +392,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         apply_focus_mode_chrome(0)
         render_output_panel()
         if log_event_name:
-            session.log(log_event_name, vision_snap=_vision_snap_for(session))
+            session.log(log_event_name, vision_snap=_vision_snap_for(session), audio_snap=_audio_snap_for(session))
 
     async def handle_run(code_override: str | None = None) -> None:
         if session.paused:
@@ -655,6 +428,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         session.log(
             "run",
             vision_snap=_vision_snap_for(session),
+            audio_snap=_audio_snap_for(session),
             run_index=session.task_runs,
             outcome=result["outcome"],
             compiled=result["compiled"],
@@ -671,6 +445,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         )
 
         if result["outcome"] == "pass":
+            _tts_stop()
             session.task_solved = True
             clear_implicit_ui()
             if not session.demo_mode and refs.get("next_btn") is not None:
@@ -678,7 +453,6 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             ui.notify("All tests passed!", type="positive")
         else:
             render_output_panel()
-            # Keep highlight synced to the latest error line if already in Implicit mode
             if cond == "implicit" and session.active_adaptation_level >= 1 and not session.behavior.muted:
                 session.active_highlight_line = target_line
                 if refs["editor"] is not None:
@@ -689,41 +463,37 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
     with ui.card().classes(
         "w-full max-w-[1520px] my-3 p-0 overflow-hidden border border-slate-300 shadow-lg rounded-xl bg-white"
     ):
-        # Title bar
+        # Dark IDE Title Bar
         with ui.row().classes("w-full items-center justify-between px-4 py-2.5 bg-slate-900 text-white flex-wrap gap-2"):
             with ui.row().classes("items-center gap-2.5"):
-                ui.element("span").classes("w-2.5 h-2.5 rounded-full bg-rose-400 inline-block")
-                ui.element("span").classes("w-2.5 h-2.5 rounded-full bg-amber-400 inline-block")
-                ui.element("span").classes("w-2.5 h-2.5 rounded-full bg-emerald-400 inline-block")
-                ui.label("C Debugging Workspace").classes("text-sm font-semibold ml-1")
+                ui.element("span").classes("w-3 h-3 rounded-full bg-rose-400 inline-block")
+                ui.element("span").classes("w-3 h-3 rounded-full bg-amber-400 inline-block")
+                ui.element("span").classes("w-3 h-3 rounded-full bg-emerald-400 inline-block")
+                ui.label("C Debugging Workspace").classes("text-base font-semibold ml-1")
 
-                if session.demo_mode:
-                    stage_txt = "LIVE DEMO MODE"
-                elif is_practice:
-                    stage_txt = "Practice Task (No Assistant)"
-                else:
-                    stage_txt = f"Block {session.block_idx + 1} of 3 · Task {session.task_in_block + 1} of 2"
-                ui.label(stage_txt).classes("text-xs px-2.5 py-0.5 rounded-full bg-slate-700 text-slate-200")
+                if not session.demo_mode:
+                    stage_txt = (
+                        "Practice Task (No Assistant)"
+                        if is_practice
+                        else f"Block {session.block_idx + 1} of 3 · Task {session.task_in_block + 1} of 2"
+                    )
+                    ui.label(stage_txt).classes("text-xs px-2.5 py-0.5 rounded-full bg-slate-700 text-slate-200")
 
-            with ui.row().classes("items-center gap-2"):
-                # Camera status pill (only if opted in)
-                cam_txt, cam_cls = _format_vision_badge(session)
-                cam_badge = ui.label(cam_txt).classes(cam_cls)
-                cam_badge.set_visibility(session.consent_webcam)
-                if session.consent_webcam:
-                    refs["focus_chrome"].append(cam_badge)
-
-                # Countdown timer (study/practice only)
+            with ui.row().classes("items-center gap-2.5"):
+                # Countdown timer (blinded study sessions only)
                 timer_lbl = ui.label(_format_mmss(session.seconds_remaining())).classes(
                     "text-xs font-mono font-semibold px-2.5 py-1 rounded bg-slate-800 text-slate-100"
                 )
                 timer_lbl.set_visibility(not session.demo_mode)
 
-                # Mute Assistant button (behavioral annoyance DV — present in ALL 3 study conditions & demo)
+                # Mute Assistant toggle (behavioral annoyance DV — present in all study conditions & workspace)
                 if not is_practice:
                     def toggle_mute() -> None:
                         new_muted = not session.behavior.muted
                         session.behavior.set_muted(new_muted)
+                        if new_muted:
+                            _tts_stop()
+                            clear_implicit_ui()
                         lat_ms = (
                             int((time.monotonic() - session.last_intervention_mono) * 1000)
                             if session.last_intervention_mono is not None
@@ -732,12 +502,11 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                         session.log(
                             "assistant_muted" if new_muted else "assistant_unmuted",
                             vision_snap=_vision_snap_for(session),
+                            audio_snap=_audio_snap_for(session),
                             ms_since_last_intervention=lat_ms,
                             last_intervention_id=session.last_intervention_id,
                         )
                         mute_btn.set_text("Unmute Assistant" if new_muted else "Mute Assistant")
-                        if new_muted:
-                            clear_implicit_ui()
                         render_assistant_panel()
 
                     mute_btn = ui.button(
@@ -745,19 +514,23 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                         on_click=toggle_mute,
                     ).props("flat dense size=sm color=white").classes("text-xs bg-slate-800 px-2.5 rounded")
 
-                # Skip task button (study / practice)
-                if not session.demo_mode:
+                if session.demo_mode:
+                    ui.link("Researcher Admin", "/admin").classes(
+                        "text-xs text-slate-300 hover:text-white uppercase tracking-wider no-underline"
+                    )
+                else:
                     def confirm_skip() -> None:
                         with ui.dialog() as dlg, ui.card().classes("p-5 max-w-sm"):
                             ui.label("Skip this task?").classes("text-base font-bold text-slate-800")
-                            ui.label("You can skip without penalty if you feel stuck. Continue to the next step?").classes("text-sm text-slate-600")
+                            ui.label("You can skip without penalty. Continue to the next step?").classes("text-sm text-slate-600")
                             with ui.row().classes("w-full justify-end gap-2 mt-3"):
                                 ui.button("Cancel", on_click=dlg.close).props("flat")
                                 def do_skip() -> None:
+                                    _tts_stop()
                                     dlg.close()
                                     if refs["editor"]:
                                         refs["editor"].dispose()
-                                    session.finish_current_task("skipped", vision_snap=_vision_snap_for(session))
+                                    session.finish_current_task("skipped", _vision_snap_for(session), _audio_snap_for(session))
                                     refresh()
                                 ui.button("Skip Task", on_click=do_skip, color="warning")
                         dlg.open()
@@ -765,65 +538,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     skip_btn = ui.button("Skip Task", on_click=confirm_skip).props("flat dense size=sm color=grey-4").classes("text-xs")
                     refs["focus_chrome"].append(skip_btn)
 
-        # Demo-mode controls (NEVER shown to real study participants)
-        if session.demo_mode:
-            with ui.row().classes("w-full items-center justify-between px-4 py-2 bg-indigo-50 border-b border-indigo-200 flex-wrap gap-2"):
-                with ui.row().classes("items-center gap-3 flex-wrap"):
-                    ui.label("Demo Controls:").classes("text-xs font-bold uppercase tracking-wider text-indigo-800")
-                    task_opts = {tid: f"{t.task_set}: {t.title}" for tid, t in TASKS.items()}
-                    def on_demo_task(e) -> None:
-                        if refs["editor"]:
-                            refs["editor"].dispose()
-                        session.demo_task_id = e.value
-                        session.start_current_task(force=True)
-                        refresh()
-                    ui.select(task_opts, value=session.demo_task_id, on_change=on_demo_task).props("dense outlined").classes("w-56 bg-white")
-
-                    def on_demo_cond(e) -> None:
-                        if refs["editor"]:
-                            refs["editor"].dispose()
-                        session.demo_condition = e.value
-                        session.chat_history.clear()
-                        session.active_adaptation_level = 0
-                        session.behavior.reset_block()
-                        session.behavior.reset_task(time.monotonic(), focus_line=task.focus_line, reset_mute=True)
-                        refresh()
-                    ui.toggle(
-                        {"control": "Control", "verbal": "Verbal Sympathy", "implicit": "Implicit Adaptation"},
-                        value=session.demo_condition,
-                        on_change=on_demo_cond,
-                    ).props("dense")
-
-                with ui.row().classes("items-center gap-1.5"):
-                    def sim_level(sev: int) -> None:
-                        line = (
-                            session.last_explanation.target_line
-                            if session.last_explanation and session.last_explanation.target_line
-                            else task.focus_line
-                        )
-                        fake = StruggleDecision(
-                            detected=True,
-                            should_intervene=True,
-                            trigger="guaranteed_first_error" if sev == 1 else "fail_streak",
-                            severity=sev,
-                            target_line=line,
-                            signals={"demo_simulated": True},
-                        )
-                        if session.last_run_result is None:
-                            # Run starter code once so simplified error card has real gcc output to simplify
-                            res = compile_and_test(session.current_code, list(task.tests))
-                            session.last_run_result = res
-                            session.last_explanation = explain_result(res, session.current_code, task.focus_line)
-                            if session.last_explanation and session.last_explanation.target_line:
-                                fake.target_line = session.last_explanation.target_line
-                        deliver_decision(fake, session.last_run_result, session.last_explanation)
-
-                    ui.button("Trigger Sev 1", on_click=lambda: sim_level(1)).props("dense outline size=sm color=indigo")
-                    ui.button("Trigger Sev 2", on_click=lambda: sim_level(2)).props("dense outline size=sm color=indigo")
-                    ui.button("Trigger Sev 3", on_click=lambda: sim_level(3)).props("dense outline size=sm color=indigo")
-                    ui.button("Reset UI", on_click=lambda: (clear_implicit_ui(), session.chat_history.clear(), render_assistant_panel())).props("dense flat size=sm color=grey")
-
-        # Focus-mode subtle exit bar (only visible in Implicit Severity 3)
+        # Focus-mode exit banner (only visible in Implicit Severity 3)
         focus_banner = ui.row().classes(
             "w-full items-center justify-between px-4 py-1.5 bg-blue-50 border-b border-blue-200 text-xs text-blue-900"
         )
@@ -833,35 +548,47 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             ui.label("Focus view active around the highlighted line.")
             ui.button("Show full view", on_click=lambda: clear_implicit_ui("focus_view_exited")).props("flat dense size=xs color=primary")
 
-        # Main workspace body (stacks vertically on narrow screens, side-by-side on desktop)
+        # Main Body (stacks vertically on narrow panes, side-by-side on desktop)
         with ui.row().classes("w-full gap-4 p-4 items-start flex-col lg:flex-row lg:flex-nowrap"):
-            # Left column: Prompt + Editor + Controls + Output
+            # Left Main Column
             with ui.column().classes("w-full lg:flex-1 min-w-0 gap-3"):
-                with ui.column().classes("w-full bg-slate-50 border border-slate-200 rounded-lg p-3 gap-1.5"):
-                    ui.label(task.title).classes("text-base font-bold text-slate-800")
+                # Task selector (Direct / Demo mode only — hidden in blinded participant sessions)
+                if session.demo_mode:
+                    task_opts = {tid: f"{t.task_set}: {t.title}" for tid, t in TASKS.items()}
+                    def on_task_sel(e) -> None:
+                        _tts_stop()
+                        if refs["editor"]:
+                            refs["editor"].dispose()
+                        session.demo_task_id = e.value
+                        session.start_current_task(force=True)
+                        refresh()
+                    sel = ui.select(task_opts, value=session.demo_task_id, label="Debugging Task", on_change=on_task_sel).classes("w-full")
+                    refs["focus_chrome"].append(sel)
+
+                # Prompt + Sample I/O
+                with ui.column().classes("w-full bg-slate-50 border border-slate-200 rounded-lg p-3 gap-2"):
+                    ui.label(task.title).classes("text-sm font-bold text-slate-800")
                     ui.label(task.prompt).classes("text-sm text-slate-700 whitespace-pre-line")
                     if task.sample:
-                        with ui.row().classes("w-full gap-3 mt-1 flex-wrap"):
-                            with ui.column().classes("flex-1 min-w-[160px] bg-white border border-slate-200 rounded p-2 gap-0.5"):
-                                ui.label("Sample Input").classes("text-[11px] font-semibold uppercase text-slate-500")
+                        with ui.row().classes("w-full gap-3 flex-wrap"):
+                            with ui.column().classes("flex-1 min-w-[150px] bg-white border border-slate-200 rounded p-2 gap-0.5"):
+                                ui.label("Sample stdin:").classes("text-[11px] font-semibold text-slate-500")
                                 ui.label(task.sample["stdin"].strip() or "(none)").classes("text-xs font-mono text-slate-800 whitespace-pre-wrap")
-                            with ui.column().classes("flex-1 min-w-[160px] bg-white border border-slate-200 rounded p-2 gap-0.5"):
-                                ui.label("Expected Output").classes("text-[11px] font-semibold uppercase text-slate-500")
+                            with ui.column().classes("flex-1 min-w-[150px] bg-white border border-slate-200 rounded p-2 gap-0.5"):
+                                ui.label("Expected stdout:").classes("text-[11px] font-semibold text-slate-500")
                                 ui.label(task.sample["expected"].strip()).classes("text-xs font-mono text-slate-800 whitespace-pre-wrap")
 
                 # Monaco C Editor
                 def on_edit(data: dict) -> None:
                     now = time.monotonic()
-                    ins = int(data.get("inserted", 0))
-                    dels = int(data.get("deleted", 0))
+                    ins, dels = int(data.get("inserted", 0)), int(data.get("deleted", 0))
                     line = data.get("cursor_line")
                     session.current_code = data.get("code", session.current_code)
                     session.log(
                         "edit",
                         vision_snap=_vision_snap_for(session),
-                        chars_inserted=ins,
-                        chars_deleted=dels,
-                        cursor_line=line,
+                        audio_snap=_audio_snap_for(session),
+                        chars_inserted=ins, chars_deleted=dels, cursor_line=line,
                     )
                     dec = session.behavior.record_edit(now, ins, dels, cursor_line=line)
                     deliver_decision(dec, session.last_run_result, session.last_explanation)
@@ -874,30 +601,25 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     session.log(
                         "undo",
                         vision_snap=_vision_snap_for(session),
-                        cursor_line=line,
-                        undos_in_window=dec.signals.get("undos_in_window"),
+                        audio_snap=_audio_snap_for(session),
+                        cursor_line=line, undos_in_window=dec.signals.get("undos_in_window"),
                     )
                     deliver_decision(dec, session.last_run_result, session.last_explanation)
 
                 def on_redo(data: dict) -> None:
                     session.current_code = data.get("code", session.current_code)
-                    session.log("redo", vision_snap=_vision_snap_for(session), cursor_line=data.get("cursor_line"))
+                    session.log("redo", vision_snap=_vision_snap_for(session), audio_snap=_audio_snap_for(session), cursor_line=data.get("cursor_line"))
 
                 def on_paste(data: dict) -> None:
                     session.behavior.record_paste(time.monotonic(), int(data.get("length", 0)))
-                    session.log(
-                        "paste",
-                        vision_snap=_vision_snap_for(session),
-                        length=int(data.get("length", 0)),
-                        cursor_line=data.get("cursor_line"),
-                    )
+                    session.log("paste", vision_snap=_vision_snap_for(session), audio_snap=_audio_snap_for(session), length=int(data.get("length", 0)))
 
                 def on_blur() -> None:
                     session.behavior.record_blur(time.monotonic())
-                    session.log("window_blur", vision_snap=_vision_snap_for(session))
+                    session.log("window_blur", vision_snap=_vision_snap_for(session), audio_snap=_audio_snap_for(session))
 
                 def on_focus() -> None:
-                    session.log("window_focus", vision_snap=_vision_snap_for(session))
+                    session.log("window_focus", vision_snap=_vision_snap_for(session), audio_snap=_audio_snap_for(session))
 
                 def on_editor_ready() -> None:
                     if cond == "implicit" and session.active_adaptation_level > 0 and not session.behavior.muted:
@@ -918,62 +640,193 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 )
                 refs["editor"] = editor
 
-                # Action buttons
+                # Action Row: Compile & Run + Condition Toggle (Direct/Demo mode only)
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                    with ui.row().classes("items-center gap-2"):
+                    with ui.row().classes("items-center gap-2 flex-wrap"):
                         run_btn = ui.button("Compile & Run", on_click=lambda: handle_run(), color="primary").props("icon=play_arrow")
 
                         def reset_starter() -> None:
+                            _tts_stop()
                             session.current_code = task.starter_code
                             editor.set_code(task.starter_code)
-                            session.log("code_reset", vision_snap=_vision_snap_for(session))
-                            ui.notify("Starter code restored.", type="info")
+                            clear_implicit_ui()
+                            session.log("code_reset", vision_snap=_vision_snap_for(session), audio_snap=_audio_snap_for(session))
 
                         ui.button("Reset Code", on_click=reset_starter).props("outline size=sm color=grey-7")
-                        ui.label("Shortcut: Ctrl+Enter").classes("text-xs text-slate-400")
 
-                    if not session.demo_mode:
-                        def next_step() -> None:
-                            editor.dispose()
-                            session.finish_current_task("solved", vision_snap=_vision_snap_for(session))
+                        if not session.demo_mode:
+                            def next_step() -> None:
+                                _tts_stop()
+                                editor.dispose()
+                                session.finish_current_task("solved", _vision_snap_for(session), _audio_snap_for(session))
+                                refresh()
+
+                            next_btn = ui.button("Continue to Next Step →", on_click=next_step, color="positive")
+                            next_btn.set_visibility(session.task_solved)
+                            refs["next_btn"] = next_btn
+
+                    if session.demo_mode:
+                        def on_cond_change(e) -> None:
+                            _tts_stop()
+                            if refs["editor"]:
+                                refs["editor"].dispose()
+                            session.demo_condition = e.value
+                            session.chat_history.clear()
+                            session.active_adaptation_level = 0
+                            session.behavior.reset_block()
+                            session.behavior.reset_task(time.monotonic(), focus_line=task.focus_line, reset_mute=True)
+                            session.log("mode_change", new_mode=e.value)
                             refresh()
 
-                        next_btn = ui.button("Continue to Next Step →", on_click=next_step, color="positive")
-                        next_btn.set_visibility(session.task_solved)
-                        refs["next_btn"] = next_btn
+                        cond_toggle = ui.toggle(
+                            {"control": "Control", "verbal": "Verbal Sympathy", "implicit": "Readability Adaptation"},
+                            value=session.demo_condition,
+                            on_change=on_cond_change,
+                        )
+                        refs["focus_chrome"].append(cond_toggle)
 
-                # Compiler & Test Output card
+                # Compiler / Program Output Card
                 with ui.card().classes("w-full p-3 border border-slate-200 shadow-none rounded-lg"):
-                    ui.label("Compiler & Test Output").classes("text-xs font-bold uppercase tracking-wider text-slate-500 mb-1")
+                    ui.label("Compiler / Program Output").classes("font-semibold text-sm text-slate-800 mb-1")
                     output_box = ui.column().classes("w-full gap-1")
                     refs["output_box"] = output_box
                     render_output_panel()
 
-            # Right column (Control & Verbal show Assistant panel; Implicit & Practice omit chat completely)
-            if not is_practice and cond in ("control", "verbal"):
+            # Right Side Column: SENSORS Card (Vision + Audio) + Assistant Card
+            show_right = session.show_sensors_panel or (not is_practice and cond in ("control", "verbal"))
+            sensor_labels: dict[str, ui.label] = {}
+
+            if show_right:
                 with ui.column().classes("w-full lg:w-80 lg:shrink-0 gap-3") as rcol:
                     refs["right_col"] = rcol
-                    with ui.card().classes("w-full p-4 border border-slate-200 shadow-none rounded-lg bg-white gap-3"):
-                        with ui.row().classes("items-center gap-2.5"):
-                            ui.avatar(assistant_name[0], color="primary", text_color="white", size="sm")
-                            with ui.column().classes("gap-0"):
-                                ui.label(assistant_name).classes("text-sm font-bold text-slate-800 leading-tight")
-                                ui.label("Coding Assistant").classes("text-[11px] text-slate-500 leading-tight")
-                        ui.separator()
-                        chat_box = ui.column().classes("w-full gap-2")
-                        refs["chat_box"] = chat_box
-                        render_assistant_panel()
 
-    # Periodic 1s timer: countdown + idle check + vision badge + focus relaxation
+                    # SENSORS Card (Vision + Audio RMS)
+                    if session.show_sensors_panel:
+                        with ui.card().classes("w-full p-4 border border-slate-200 shadow-none rounded-lg bg-slate-50 gap-2") as scard:
+                            refs["focus_chrome"].append(scard)
+                            with ui.row().classes("w-full items-center justify-between"):
+                                ui.label("SENSORS").classes("text-xs font-bold uppercase tracking-wider text-slate-500")
+                                if session.demo_mode:
+                                    def reset_sensors() -> None:
+                                        VISION_TRACKER.reset(reset_calibration=False)
+                                        AUDIO_TRACKER.reset()
+                                    ui.button("Reset", on_click=reset_sensors).props("flat dense size=xs color=grey")
+
+                            # VISION section
+                            with ui.row().classes("w-full items-center justify-between"):
+                                ui.label("VISION").classes("text-[11px] font-semibold uppercase tracking-wider text-slate-500")
+                                if session.demo_mode:
+                                    def toggle_cam(e) -> None:
+                                        session.use_vision = bool(e.value)
+                                        if session.use_vision:
+                                            VISION_TRACKER.start()
+                                            VISION_TRACKER.reset(reset_calibration=False)
+                                        else:
+                                            VISION_TRACKER.stop()
+                                    ui.switch("Cam", value=session.use_vision, on_change=toggle_cam).props("dense size=xs")
+
+                            sensor_labels["v_status"] = ui.label("Status: Camera Off").classes("text-xs font-mono text-slate-600")
+                            sensor_labels["v_details"] = ui.label(
+                                "Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --"
+                            ).classes("text-xs font-mono text-slate-700 whitespace-pre-line leading-relaxed")
+
+                            ui.separator().classes("my-1")
+
+                            # AUDIO section (RMS only, never recorded)
+                            with ui.row().classes("w-full items-center justify-between"):
+                                ui.label("AUDIO").classes("text-[11px] font-semibold uppercase tracking-wider text-slate-500")
+                                if session.demo_mode:
+                                    def toggle_mic(e) -> None:
+                                        session.use_audio = bool(e.value)
+                                        if session.use_audio:
+                                            AUDIO_TRACKER.start()
+                                            AUDIO_TRACKER.reset()
+                                        else:
+                                            AUDIO_TRACKER.stop()
+                                    ui.switch("Mic", value=session.use_audio, on_change=toggle_mic).props("dense size=xs")
+
+                            sensor_labels["a_details"] = ui.label(
+                                "Status: Mic Off\nRMS Level: --\nSpeech Time: --\nSilence Time: --"
+                            ).classes("text-xs font-mono text-slate-700 whitespace-pre-line leading-relaxed")
+
+                    # Assistant Card (shown ONLY in Control & Verbal — NEVER in Implicit or Practice)
+                    if not is_practice and cond in ("control", "verbal"):
+                        with ui.card().classes("w-full p-4 border border-slate-200 shadow-none rounded-lg bg-white gap-3"):
+                            with ui.row().classes("w-full items-center justify-between"):
+                                with ui.row().classes("items-center gap-2.5"):
+                                    ui.avatar(assistant_name[0], color="primary", text_color="white", size="sm")
+                                    with ui.column().classes("gap-0"):
+                                        ui.label(assistant_name).classes("text-sm font-bold text-slate-800 leading-tight")
+                                        ui.label("Coding Assistant").classes("text-[11px] text-slate-500 leading-tight")
+                                if cond == "verbal":
+                                    def toggle_tts(e) -> None:
+                                        session.tts_enabled = bool(e.value)
+                                        if not session.tts_enabled:
+                                            _tts_stop()
+                                    ui.switch("Voice", value=session.tts_enabled, on_change=toggle_tts).props("dense size=xs")
+                            ui.separator()
+                            chat_box = ui.column().classes("w-full gap-2")
+                            refs["chat_box"] = chat_box
+                            render_assistant_panel()
+
+    def refresh_sensors_ui() -> None:
+        if not sensor_labels:
+            return
+        if not session.use_vision:
+            sensor_labels["v_status"].set_text("Status: Camera Off (opt-in)")
+            sensor_labels["v_status"].classes(replace="text-xs font-mono text-slate-500")
+            sensor_labels["v_details"].set_text(
+                "Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --"
+            )
+        else:
+            vs = VISION_TRACKER.get_snapshot()
+            if not vs.camera_ok:
+                sensor_labels["v_status"].set_text(f"Status: Camera Offline ({vs.error or 'unavailable'})")
+                sensor_labels["v_status"].classes(replace="text-xs font-mono text-rose-600")
+                sensor_labels["v_details"].set_text("Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --")
+            elif not vs.model_loaded:
+                sensor_labels["v_status"].set_text("Status: Model Missing")
+                sensor_labels["v_status"].classes(replace="text-xs font-mono text-amber-700")
+            else:
+                if vs.face_detected is False:
+                    st_txt, st_cls = "Status: No Face Detected", "text-xs font-mono text-amber-700"
+                elif vs.looking_at_screen:
+                    st_txt, st_cls = "Status: Looking at Screen", "text-xs font-mono text-emerald-700"
+                else:
+                    st_txt, st_cls = "Status: Looking Away", "text-xs font-mono text-amber-700"
+                sensor_labels["v_status"].set_text(st_txt)
+                sensor_labels["v_status"].classes(replace=st_cls)
+                yaw_s = f"{vs.yaw_offset:+.2f}" if vs.yaw_offset is not None else "--"
+                pit_s = f"{vs.pitch_offset:+.2f}" if vs.pitch_offset is not None else "--"
+                sensor_labels["v_details"].set_text(
+                    f"Away Total: {vs.gaze_away_sec or 0.0:.1f}s\n"
+                    f"Current Streak: {vs.away_streak_sec or 0.0:.1f}s\n"
+                    f"Longest Streak: {vs.longest_streak_sec or 0.0:.1f}s\n"
+                    f"Streak Count: #{vs.streak_count or 0}\n"
+                    f"Head Yaw: {yaw_s}\n"
+                    f"Head Pitch: {pit_s}"
+                )
+
+        if not session.use_audio:
+            sensor_labels["a_details"].set_text("Status: Mic Off (opt-in)\nRMS Level: --\nSpeech Time: --\nSilence Time: --")
+        else:
+            aus = AUDIO_TRACKER.get_snapshot()
+            if not aus.mic_ok:
+                sensor_labels["a_details"].set_text(f"Status: Mic Offline ({aus.error or 'unavailable'})\nRMS Level: --\nSpeech Time: --\nSilence Time: --")
+            else:
+                sensor_labels["a_details"].set_text(
+                    f"Status: {aus.status_label}\n"
+                    f"RMS Level: {aus.rms_level or 0.0:.4f}\n"
+                    f"Speech Time: {aus.speech_time_sec or 0.0:.1f}s\n"
+                    f"Silence Time: {aus.silence_time_sec or 0.0:.1f}s"
+                )
+
     timed_out_guard = {"done": False}
 
     def tick_workspace() -> None:
         if session.paused:
             return
-        if session.consent_webcam:
-            t_txt, t_cls = _format_vision_badge(session)
-            cam_badge.set_text(t_txt)
-            cam_badge.classes(replace=t_cls)
+        refresh_sensors_ui()
 
         if not session.demo_mode:
             rem = session.seconds_remaining()
@@ -982,15 +835,15 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 timer_lbl.classes(replace="text-xs font-mono font-semibold px-2.5 py-1 rounded bg-amber-600 text-white")
             if rem <= 0 and not timed_out_guard["done"]:
                 timed_out_guard["done"] = True
+                _tts_stop()
                 if refs["editor"]:
                     refs["editor"].dispose()
-                session.finish_current_task("timeout", vision_snap=_vision_snap_for(session))
+                session.finish_current_task("timeout", _vision_snap_for(session), _audio_snap_for(session))
                 refresh()
                 return
 
         now = time.monotonic()
-        snap = _vision_snap_for(session)
-        idle_dec = session.behavior.check_idle(now, vision_snapshot=snap)
+        idle_dec = session.behavior.check_idle(now, vision_snapshot=_vision_snap_for(session))
         if idle_dec.detected:
             deliver_decision(idle_dec, session.last_run_result, session.last_explanation)
 
@@ -998,7 +851,8 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             session.behavior.active_severity = 0
             clear_implicit_ui("adaptation_relaxed")
 
-    timers.append(ui.timer(1.0, tick_workspace))
+    refresh_sensors_ui()
+    timers.append(ui.timer(0.5, tick_workspace))
 
 
 # ---------------------------------------------------------------------------
@@ -1006,23 +860,27 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
 # ---------------------------------------------------------------------------
 
 @ui.page("/")
-def participant_page(sid: str | None = None, demo: int = 0) -> None:
+def workspace_page(sid: str | None = None, demo: int = 0) -> None:
     register_monaco_assets()
 
     session: SessionState | None = None
-    if demo == 1:
-        demo_sid = app.storage.user.get("demo_sid")
-        session = MANAGER.get(demo_sid)
-        if session is None or not session.demo_mode:
-            session = MANAGER.create_session("DEMO", demo_mode=True)
-            app.storage.user["demo_sid"] = session.session_id
-    elif sid:
+    if sid:
         session = MANAGER.get(sid)
         if session is not None:
             app.storage.user["session_id"] = sid
-    else:
+    elif demo == 0:
         saved_sid = app.storage.user.get("session_id")
-        session = MANAGER.get(saved_sid)
+        candidate = MANAGER.get(saved_sid)
+        if candidate is not None and not candidate.demo_mode and candidate.stage != "debrief":
+            session = candidate
+
+    # Default directly to the clean single-screen workspace (no friction, instant testing)
+    if session is None:
+        ws_sid = app.storage.user.get("workspace_sid")
+        session = MANAGER.get(ws_sid)
+        if session is None or not session.demo_mode:
+            session = MANAGER.create_session("WORKSPACE", demo_mode=True, use_vision=False, use_audio=False)
+            app.storage.user["workspace_sid"] = session.session_id
 
     active_timers: list = []
 
@@ -1043,24 +901,10 @@ def participant_page(sid: str | None = None, demo: int = 0) -> None:
         cancel_timers()
         stage_host.clear()
         with stage_host:
-            if session is None:
-                _render_landing()
-            elif session.stage == "consent":
-                _render_consent(session, refresh)
-            elif session.stage == "pretest":
-                _render_pretest(session, refresh)
-            elif session.stage == "calibration":
-                _render_calibration(session, refresh, active_timers)
-            elif session.stage in ("practice", "task"):
+            if session.stage in ("practice", "task"):
                 _render_workspace(session, refresh, active_timers)
-            elif session.stage == "block_intro":
-                _render_block_intro(session, refresh)
-            elif session.stage == "task_check":
-                _render_task_check(session, refresh)
-            elif session.stage == "block_survey":
-                _render_block_survey(session, refresh)
-            elif session.stage == "final_ranking":
-                _render_final_ranking(session, refresh)
+            elif session.stage == "block_break":
+                _render_block_break(session, refresh)
             elif session.stage == "debrief":
                 _render_debrief(session)
 
@@ -1081,7 +925,7 @@ def admin_page() -> None:
             if not authed:
                 with ui.card().classes("w-full max-w-md mx-auto mt-12 p-6 border border-slate-200 rounded-xl bg-white"):
                     ui.label("Researcher Console").classes("text-xl font-bold text-slate-800")
-                    ui.label("Enter the researcher access key to manage study sessions.").classes("text-sm text-slate-500")
+                    ui.label("Enter the researcher access key to manage blinded study sessions and export CSVs.").classes("text-sm text-slate-500")
                     key_in = ui.input("Access Key", password=True, password_toggle_button=True).classes("w-full mt-3").props("outlined")
 
                     def unlock() -> None:
@@ -1099,50 +943,57 @@ def admin_page() -> None:
                     ui.label("EMPATHY Researcher Console").classes("text-2xl font-bold text-slate-800")
                     ui.label(f"Config hash: {CONFIG_HASH}  ·  Git: {GIT_COMMIT}").classes("text-xs font-mono text-slate-500")
                 with ui.row().classes("gap-2"):
-                    ui.button("Open Live Demo Mode", on_click=lambda: ui.navigate.to("/?demo=1"), color="secondary").props("outline")
-                    ui.button(
-                        "Lock",
-                        on_click=lambda: (app.storage.user.pop("admin_ok", None), render_admin()),
-                    ).props("flat color=grey")
+                    ui.button("Open Direct Workspace", on_click=lambda: ui.navigate.to("/?demo=1"), color="secondary").props("outline")
+                    ui.button("Lock", on_click=lambda: (app.storage.user.pop("admin_ok", None), render_admin())).props("flat color=grey")
 
-            # Create participant session
+            # Create blinded participant session
             with ui.card().classes("w-full p-5 border border-slate-200 rounded-xl bg-white gap-3"):
-                ui.label("Create Participant Session").classes("text-base font-bold text-slate-800")
+                ui.label("Create Blinded Participant Session (Google Forms Workflow)").classes("text-base font-bold text-slate-800")
+                ui.label(
+                    "Administer Consent & Pre-Test via Google Forms, enter the participant's ID & expertise group below, "
+                    "and open the generated link. Between blocks, the app pauses for your Post-Block Google Form."
+                ).classes("text-xs text-slate-500")
+
                 with ui.row().classes("w-full items-end gap-3 flex-wrap"):
-                    pid_in = ui.input("Participant ID (e.g. P001)").classes("w-52").props("outlined dense")
+                    pid_in = ui.input("Participant ID (e.g. P001)").classes("w-48").props("outlined dense")
                     exp_sel = ui.select(
-                        {
-                            "auto": "Auto (classify from pre-test)",
-                            "novice": "Novice (override)",
-                            "intermediate": "Intermediate (override)",
-                        },
-                        value="auto",
+                        {"novice": "Novice", "intermediate": "Intermediate"},
+                        value="novice",
                         label="Expertise Group",
-                    ).classes("w-64").props("outlined dense")
-                    created_box = ui.column().classes("w-full")
+                    ).classes("w-44").props("outlined dense")
+                    cam_cb = ui.checkbox("Enable Vision (Webcam)", value=False)
+                    mic_cb = ui.checkbox("Enable Audio (RMS only)", value=False)
+                    show_sens_cb = ui.checkbox("Show Sensors card", value=False)
+                    skip_prac_cb = ui.checkbox("Skip Practice", value=False)
 
-                    def create() -> None:
-                        pid = (pid_in.value or "").strip()
-                        if not pid:
-                            ui.notify("Please enter a Participant ID.", type="warning")
-                            return
-                        sess = MANAGER.create_session(pid, expertise_group=str(exp_sel.value))
-                        created_box.clear()
-                        with created_box:
-                            with ui.row().classes("w-full items-center justify-between bg-emerald-50 border border-emerald-200 rounded p-3 flex-wrap gap-2"):
-                                sched = (
-                                    f"Order: {' → '.join(sess.condition_order)} | Sets: {' → '.join(sess.task_set_order)}"
-                                    if sess.condition_order
-                                    else "Schedule will auto-assign upon pre-test completion."
-                                )
-                                ui.label(f"Created {sess.participant_id} · Code: {sess.session_id} · {sched}").classes("text-xs font-mono text-emerald-900")
-                                ui.link(f"Open Participant View (/?sid={sess.session_id})", f"/?sid={sess.session_id}", new_tab=True).classes(
-                                    "text-xs font-semibold text-indigo-700 underline"
-                                )
-                        pid_in.value = ""
-                        render_sessions_table()
+                created_box = ui.column().classes("w-full")
 
-                    ui.button("Create Session", on_click=create, color="primary")
+                def create() -> None:
+                    pid = (pid_in.value or "").strip()
+                    if not pid:
+                        ui.notify("Please enter a Participant ID.", type="warning")
+                        return
+                    sess = MANAGER.create_session(
+                        pid,
+                        expertise_group=str(exp_sel.value),
+                        demo_mode=False,
+                        use_vision=bool(cam_cb.value),
+                        use_audio=bool(mic_cb.value),
+                        show_sensors_panel=bool(show_sens_cb.value),
+                        skip_practice=bool(skip_prac_cb.value),
+                    )
+                    created_box.clear()
+                    with created_box:
+                        with ui.row().classes("w-full items-center justify-between bg-emerald-50 border border-emerald-200 rounded p-3 flex-wrap gap-2"):
+                            sched = f"Order: {' → '.join(sess.condition_order)} | Sets: {' → '.join(sess.task_set_order)}"
+                            ui.label(f"Created {sess.participant_id} ({sess.expertise_group}) · {sched}").classes("text-xs font-mono text-emerald-900")
+                            ui.link(f"Open Participant View (/?sid={sess.session_id})", f"/?sid={sess.session_id}", new_tab=True).classes(
+                                "text-xs font-semibold text-indigo-700 underline"
+                            )
+                    pid_in.value = ""
+                    render_sessions_table()
+
+                ui.button("Create Session", on_click=create, color="primary").classes("w-fit")
 
             # Active sessions table
             with ui.card().classes("w-full p-5 border border-slate-200 rounded-xl bg-white gap-2"):
@@ -1179,28 +1030,48 @@ def admin_page() -> None:
 
             render_sessions_table()
 
-            # Counterbalancing counts & saved logs
-            with ui.card().classes("w-full p-5 border border-slate-200 rounded-xl bg-white gap-2"):
-                ui.label("Counterbalancing & Saved Telemetry Files").classes("text-base font-bold text-slate-800")
+            # Telemetry CSV Export + Counterbalancing Summary
+            with ui.card().classes("w-full p-5 border border-slate-200 rounded-xl bg-white gap-3"):
+                ui.label("Telemetry Export (for Results & Analysis)").classes("text-base font-bold text-slate-800")
                 counts = MANAGER.counter._read().get("counts", {})
                 ui.label(
-                    f"Assigned schedules — Novice: {counts.get('novice', 0)} · Intermediate: {counts.get('intermediate', 0)}"
-                ).classes("text-sm font-mono text-slate-700")
+                    f"Counterbalanced assignments — Novice: {counts.get('novice', 0)} · Intermediate: {counts.get('intermediate', 0)}"
+                ).classes("text-xs font-mono text-slate-700")
+
+                def download_csv(which: str) -> None:
+                    recs = load_jsonl_files(RAW_DIR, include_demo=False)
+                    trials_df, _blocks_df, interv_df = build_tables(recs)
+                    df = trials_df if which == "trials" else interv_df
+                    if df.empty:
+                        ui.notify("No study session telemetry recorded yet (create a participant session first).", type="warning")
+                        return
+                    csv_bytes = df.to_csv(index=False).encode("utf-8")
+                    ui.download(csv_bytes, f"empathy_{which}.csv")
+
+                with ui.row().classes("gap-2 flex-wrap"):
+                    ui.button("Download trials.csv", on_click=lambda: download_csv("trials"), color="primary").props("outline size=sm icon=download")
+                    ui.button("Download interventions.csv", on_click=lambda: download_csv("interventions"), color="primary").props("outline size=sm icon=download")
+
                 RAW_DIR.mkdir(parents=True, exist_ok=True)
                 files = sorted(RAW_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-                ui.label(f"Saved JSONL files in data/raw/: {len(files)}").classes("text-xs text-slate-500")
-                for f in files[:15]:
+                ui.label(f"Saved raw telemetry files in data/raw/: {len(files)}").classes("text-xs text-slate-500")
+                for f in files[:12]:
                     ui.label(f"• {f.name} ({f.stat().st_size:,} bytes)").classes("text-xs font-mono text-slate-600")
 
     render_admin()
 
 
-app.on_shutdown(VISION_TRACKER.stop)
+def _shutdown_sensors() -> None:
+    VISION_TRACKER.stop()
+    AUDIO_TRACKER.stop()
+
+
+app.on_shutdown(_shutdown_sensors)
 
 
 def start_server() -> None:
     port = int(CFG.get("app", {}).get("port", 8081))
-    title = CFG.get("app", {}).get("title", "C Debugging Study Workspace")
+    title = CFG.get("app", {}).get("title", "C Debugging Workspace")
     secret = os.environ.get("EMPATHY_STORAGE_SECRET", "empathy-local-study-secret")
     ui.run(title=title, port=port, storage_secret=secret, reload=False)
 

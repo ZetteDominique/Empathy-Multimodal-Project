@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 
 DEFAULT_BEHAVIOR_CONFIG = {
-    "fail_streak_threshold": 2,
+    "fail_streak_threshold": 1,
     "eq_window": 6,
     "eq_high_threshold": 0.50,
     "undo_window_sec": 5.0,
@@ -17,13 +17,13 @@ DEFAULT_BEHAVIOR_CONFIG = {
     "delete_min_chars": 25,
     "delete_ratio_threshold": 0.40,
     "delete_block_chars": 40,
-    "idle_threshold_sec": 40.0,
-    "idle_start_grace_sec": 60.0,
-    "idle_post_run_grace_sec": 20.0,
+    "idle_threshold_sec": 30.0,
+    "idle_start_grace_sec": 40.0,
+    "idle_post_run_grace_sec": 15.0,
     "gaze_away_trigger_sec": 5.0,
     "scheduler": {
-        "cooldown_sec": 45.0,
-        "max_interventions_per_task": 4,
+        "cooldown_sec": 3.0,
+        "max_interventions_per_task": 99,
         "guaranteed_first_failure": True,
         "productive_edit_reset_sec": 25.0,
     },
@@ -304,12 +304,14 @@ class BehaviorMonitor:
 
         streak_th = int(self.cfg["fail_streak_threshold"])
         if self.fail_streak >= streak_th:
-            high = (
-                self.fail_streak >= streak_th + 1
-                or (self.same_error_streak >= 2 and self.fail_streak >= 2)
-                or (self.rolling_eq >= float(self.cfg["eq_high_threshold"]) and self.fail_streak >= 2)
-            )
-            severity = 3 if high else 2
+            if self.fail_streak >= 3 or (self.same_error_streak >= 3) or (
+                self.rolling_eq >= float(self.cfg["eq_high_threshold"]) and self.fail_streak >= 3
+            ):
+                severity = 3
+            elif self.fail_streak >= 2:
+                severity = 2
+            else:
+                severity = 1
             return self._schedule("fail_streak", severity, self.last_target_line, now)
 
         return StruggleDecision(detected=False, signals=self._signals(now))

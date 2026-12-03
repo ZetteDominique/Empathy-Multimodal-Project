@@ -1,4 +1,8 @@
-"""Per-participant study session state, counterbalancing, message selection, and JSONL telemetry."""
+"""Per-participant study session state, counterbalancing, message selection, and JSONL telemetry.
+
+Surveys (consent, pre-test, post-block ratings, final ranking) are handled externally via
+Google Forms so the web app stays focused on the C Debugging Workspace and behavioral telemetry.
+"""
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -8,18 +12,24 @@ from pathlib import Path
 import random
 import subprocess
 import time
+import urllib.parse
 import uuid
 import yaml
 
 from c_core.tasks import TASKS, CTask
 from modalities.behavior import BehaviorMonitor
-from study.questionnaires import classify_expertise, score_pretest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = PROJECT_ROOT / "config.yaml"
 DATA_DIR = PROJECT_ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 ASSIGNMENTS_PATH = DATA_DIR / "assignments.json"
+
+CONDITION_DEBRIEF_LABELS = {
+    "control": "Neutral Control — brief factual line pointer without emotional language or UI changes",
+    "verbal": "Verbal Sympathy — explicit empathic encouragement (text + spoken TTS) with the same line pointer",
+    "implicit": "Implicit Readability Adaptation — silent line highlighting, simplified error output / diff, and focus mode",
+}
 
 
 def load_config(path: Path = CONFIG_PATH) -> tuple[dict, str]:
@@ -46,12 +56,19 @@ def get_admin_key(cfg: dict) -> str:
     return os.environ.get(env_name, default)
 
 
-def compute_schedule(cfg: dict, group_count: int) -> tuple[list[str], list[str]]:
-    """Assign counterbalanced condition order & Latin-square task set order.
+def format_google_form_url(cfg: dict, kind: str, participant_id: str, block: int = 0) -> str:
+    template = (cfg.get("google_forms", {}).get(kind) or "").strip()
+    if not template:
+        return ""
+    return (
+        template
+        .replace("{participant_id}", urllib.parse.quote(participant_id))
+        .replace("{block}", str(block))
+    )
 
-    Rotates cleanly across all 6 * 3 = 18 (condition_order, task_set_order) pairings
-    within each expertise group before repeating.
-    """
+
+def compute_schedule(cfg: dict, group_count: int) -> tuple[list[str], list[str]]:
+    """Assign counterbalanced condition order & Latin-square task set order (18 unique pairs)."""
     study_cfg = cfg["study"]
     cond_orders = study_cfg["condition_orders"]
     set_orders = study_cfg["task_set_orders"]
@@ -100,37 +117,35 @@ class AssignmentCounter:
 
 @dataclass
 class SessionState:
-    """Isolated state for one participant session (never shared globally across tabs)."""
+    """Isolated state for one participant or direct workspace session."""
 
     session_id: str
     participant_id: str
     cfg: dict
     config_hash: str
     git_commit: str
-    expertise_group: str = "pending"          # 'novice', 'intermediate', or 'pending' (auto after pretest)
-    expertise_override: bool = False          # True if researcher explicitly set expertise on /admin
+    expertise_group: str = "novice"          # 'novice', 'intermediate', or 'demo'
     condition_order: list[str] = field(default_factory=list)
     task_set_order: list[str] = field(default_factory=list)
-    demo_mode: bool = False
-    demo_condition: str = "implicit"
+    demo_mode: bool = False                  # True = direct workspace (task & condition selectable)
+    demo_condition: str = "verbal"           # Default directly to Verbal Sympathy for instant testing!
     demo_task_id: str = "A1_array_sum"
+    show_sensors_panel: bool = True
 
-    # Flow state machine:
-    # consent -> pretest -> (calibration) -> practice -> block_intro -> task -> task_check
-    #   -> [task 2 -> task_check] -> block_survey -> ... -> final_ranking -> debrief
-    stage: str = "consent"
-    block_idx: int = -1                       # -1 = practice/pre, 0..2 = study blocks 1..3
-    task_in_block: int = 0                    # 0 or 1 within a block
-    trial_index: int = 0                      # monotonic count of task attempts (0 = practice, 1..6 = study)
+    # Blinded study flow (no in-app questionnaires — Google Forms used between blocks):
+    # practice -> task (Block 1 T1, T2) -> block_break -> task (Block 2) -> block_break
+    #          -> task (Block 3) -> block_break -> debrief
+    stage: str = "practice"
+    block_idx: int = -1                      # -1 = practice, 0..2 = study blocks 1..3
+    task_in_block: int = 0                   # 0 or 1 within a block
+    trial_index: int = 0                     # 0 = practice, 1..6 = study
 
-    # Consent & demographics
-    consent_data: bool = False
-    consent_webcam: bool = False
-    pretest_score: int | None = None
-    course_level: str = ""
-    years_coding: float = 0.0
+    # Opt-in multimodal sensors
+    use_vision: bool = False
+    use_audio: bool = False
+    tts_enabled: bool = True                 # Spoken voice in Verbal Sympathy mode
 
-    # Active task runtime state (persists across browser refreshes)
+    # Active task runtime state (persists across refreshes)
     current_code: str = ""
     task_started_mono: float = 0.0
     task_runs: int = 0
@@ -147,7 +162,6 @@ class SessionState:
     active_highlight_line: int | None = None
     paused: bool = False
 
-    # Lifecycle & trackers
     session_started_mono: float = field(default_factory=time.monotonic)
     behavior: BehaviorMonitor = field(init=False)
     log_path: Path = field(init=False)
@@ -165,14 +179,17 @@ class SessionState:
             self.stage = "task"
             self.condition_order = ["control", "verbal", "implicit"]
             self.task_set_order = ["A", "B", "C"]
-            self.start_current_task(force=True)
         self.log(
             "session_start",
-            app_version="2.0",
+            app_version="2.1",
             git_commit=self.git_commit,
             config_hash=self.config_hash,
             demo_mode=self.demo_mode,
+            use_vision=self.use_vision,
+            use_audio=self.use_audio,
         )
+        if self.demo_mode:
+            self.start_current_task(force=True)
 
     @property
     def active_condition(self) -> str:
@@ -198,7 +215,7 @@ class SessionState:
     def current_task(self) -> CTask | None:
         if self.demo_mode:
             return TASKS.get(self.demo_task_id) or next(iter(TASKS.values()), None)
-        if self.stage == "practice" or (self.stage == "task_check" and self.block_idx < 0):
+        if self.stage == "practice" or self.block_idx < 0:
             return TASKS.get(self.cfg["study"]["practice_task_id"])
         if 0 <= self.block_idx < len(self.task_set_order):
             set_name = self.task_set_order[self.block_idx]
@@ -209,7 +226,7 @@ class SessionState:
 
     def time_limit_sec(self) -> int:
         if self.demo_mode:
-            return 0  # no countdown in demo mode
+            return 0
         if self.stage == "practice" or self.block_idx < 0:
             return int(self.cfg["study"].get("practice_time_limit_sec", 300))
         return int(self.cfg["study"].get("task_time_limit_sec", 420))
@@ -252,8 +269,8 @@ class SessionState:
         )
         self.log("task_start", focus_line=task.focus_line, bug_types=list(task.bug_types))
 
-    def finish_current_task(self, reason: str, vision_snap=None) -> None:
-        """Close the active task ('solved' | 'timeout' | 'skipped') and transition stage."""
+    def finish_current_task(self, reason: str, vision_snap=None, audio_snap=None) -> None:
+        """Close the active task ('solved' | 'timeout' | 'skipped') and advance smoothly."""
         elapsed = round(max(0.0, time.monotonic() - self.task_started_mono), 2)
         if reason == "timeout":
             self.task_timed_out = True
@@ -262,6 +279,7 @@ class SessionState:
         self.log(
             "task_end",
             vision_snap=vision_snap,
+            audio_snap=audio_snap,
             end_reason=reason,
             solved=self.task_solved,
             timed_out=self.task_timed_out,
@@ -277,23 +295,17 @@ class SessionState:
         self.task_logged_start = False
         if self.demo_mode:
             return
+
         if self.block_idx < 0:
-            # Practice finished -> enter Block 1 intro
+            # Practice finished -> straight into Block 1 Task 1
             self.block_idx = 0
             self.task_in_block = 0
+            self.trial_index = 1
             self.behavior.reset_block()
-            self.stage = "block_intro"
-        else:
-            # Study task -> 1-item frustration check (used for RQ3 detector validation)
-            self.stage = "task_check"
+            self.stage = "task"
+            self.start_current_task(force=True)
+            return
 
-    def submit_task_check(self, frustration_rating: int, vision_snap=None) -> None:
-        self.log(
-            "questionnaire",
-            vision_snap=vision_snap,
-            instrument="task_frustration",
-            responses={"task_frustration": int(frustration_rating)},
-        )
         set_name = self.task_set_order[self.block_idx]
         tasks_in_this_block = self.cfg["study"]["task_sets"][set_name]
         if self.task_in_block + 1 < len(tasks_in_this_block):
@@ -302,92 +314,21 @@ class SessionState:
             self.stage = "task"
             self.start_current_task(force=True)
         else:
-            self.stage = "block_survey"
+            # Block finished -> Google Form checkpoint
+            self.stage = "block_break"
 
-    def submit_block_survey(self, responses: dict, comment: str = "", vision_snap=None) -> None:
-        self.log(
-            "questionnaire",
-            vision_snap=vision_snap,
-            instrument="block_survey",
-            responses=responses,
-            comment=comment.strip(),
-        )
+    def continue_after_block_break(self, vision_snap=None, audio_snap=None) -> None:
+        self.log("block_break_completed", vision_snap=vision_snap, audio_snap=audio_snap)
         if self.block_idx + 1 < len(self.condition_order):
             self.block_idx += 1
             self.task_in_block = 0
+            self.trial_index += 1
             self.behavior.reset_block()
-            self.stage = "block_intro"
-        else:
-            self.stage = "final_ranking"
-
-    def submit_pretest(
-        self,
-        answers: dict[str, str],
-        course_level: str,
-        years_coding: float,
-        self_efficacy: dict[str, int],
-        counter: AssignmentCounter,
-        vision_snap=None,
-    ) -> None:
-        score = score_pretest(answers)
-        self.pretest_score = score
-        self.course_level = course_level
-        self.years_coding = years_coding
-        min_score = int(self.cfg["study"].get("pretest_intermediate_min_score", 4))
-        inferred = classify_expertise(score, course_level, min_score=min_score)
-        if not self.expertise_override:
-            self.expertise_group = inferred
-        if not self.condition_order or not self.task_set_order:
-            self.condition_order, self.task_set_order = counter.next_schedule(
-                self.cfg, self.participant_id, self.expertise_group
-            )
-        self.log(
-            "pretest_submitted",
-            vision_snap=vision_snap,
-            pretest_score=score,
-            inferred_expertise=inferred,
-            assigned_expertise=self.expertise_group,
-            course_level=course_level,
-            years_coding=years_coding,
-            answers=answers,
-            self_efficacy=self_efficacy,
-        )
-        if self.consent_webcam:
-            self.stage = "calibration"
-        else:
-            self.stage = "practice"
-            self.trial_index = 0
+            self.stage = "task"
             self.start_current_task(force=True)
-
-    def finish_calibration(self, vision_snap=None, skipped: bool = False) -> None:
-        self.log("vision_calibration", vision_snap=vision_snap, skipped=skipped)
-        self.stage = "practice"
-        self.trial_index = 0
-        self.start_current_task(force=True)
-
-    def start_block_after_intro(self, pre_sam: dict[str, int], vision_snap=None) -> None:
-        self.log("questionnaire", vision_snap=vision_snap, instrument="pre_block_sam", responses=pre_sam)
-        self.trial_index += 1
-        self.stage = "task"
-        self.start_current_task(force=True)
-
-    def submit_final_ranking(self, ranking: dict, best_why: str, annoy_why: str, vision_snap=None) -> None:
-        # Map block-blind labels (block_1, block_2, block_3) to actual conditions for analysis.
-        cond_ranking = {}
-        for rank_pos, block_key in ranking.items():
-            idx = int(block_key.split("_")[1]) - 1
-            if 0 <= idx < len(self.condition_order):
-                cond_ranking[rank_pos] = self.condition_order[idx]
-        self.log(
-            "preference",
-            vision_snap=vision_snap,
-            block_ranking=ranking,
-            condition_ranking=cond_ranking,
-            best_why=best_why.strip(),
-            annoy_why=annoy_why.strip(),
-        )
-        self.log("session_end", vision_snap=vision_snap)
-        self.stage = "debrief"
+        else:
+            self.log("session_end", vision_snap=vision_snap, audio_snap=audio_snap)
+            self.stage = "debrief"
 
     def pick_message(
         self,
@@ -410,30 +351,57 @@ class SessionState:
         msg_id = f"{condition}:{trigger}:{idx}"
         return msg_id, text
 
-    def _vision_fields(self, snap) -> dict:
-        if not self.consent_webcam or snap is None:
-            return {
+    def _sensor_fields(self, vision_snap, audio_snap) -> dict:
+        if not self.use_vision or vision_snap is None:
+            v = {
                 "vision_available": False,
                 "vision_camera_ok": None,
                 "face_detected": None,
                 "looking_at_screen": None,
                 "gaze_away_sec": None,
                 "away_streak_sec": None,
+                "longest_streak_sec": None,
+                "streak_count": None,
+                "yaw_offset": None,
+                "pitch_offset": None,
                 "brow_down_score": None,
                 "mouth_press_score": None,
             }
-        return {
-            "vision_available": bool(getattr(snap, "model_loaded", False) and snap.camera_ok),
-            "vision_camera_ok": snap.camera_ok,
-            "face_detected": snap.face_detected,
-            "looking_at_screen": snap.looking_at_screen,
-            "gaze_away_sec": snap.gaze_away_sec,
-            "away_streak_sec": getattr(snap, "away_streak_sec", None),
-            "brow_down_score": getattr(snap, "brow_down_score", None),
-            "mouth_press_score": getattr(snap, "mouth_press_score", None),
-        }
+        else:
+            v = {
+                "vision_available": bool(getattr(vision_snap, "model_loaded", False) and vision_snap.camera_ok),
+                "vision_camera_ok": vision_snap.camera_ok,
+                "face_detected": vision_snap.face_detected,
+                "looking_at_screen": vision_snap.looking_at_screen,
+                "gaze_away_sec": vision_snap.gaze_away_sec,
+                "away_streak_sec": getattr(vision_snap, "away_streak_sec", None),
+                "longest_streak_sec": getattr(vision_snap, "longest_streak_sec", None),
+                "streak_count": getattr(vision_snap, "streak_count", None),
+                "yaw_offset": getattr(vision_snap, "yaw_offset", None),
+                "pitch_offset": getattr(vision_snap, "pitch_offset", None),
+                "brow_down_score": getattr(vision_snap, "brow_down_score", None),
+                "mouth_press_score": getattr(vision_snap, "mouth_press_score", None),
+            }
 
-    def log(self, event: str, vision_snap=None, **payload) -> None:
+        if not self.use_audio or audio_snap is None:
+            a = {
+                "audio_available": False,
+                "audio_is_speaking": None,
+                "audio_rms_level": None,
+                "audio_speech_time_sec": None,
+                "audio_silence_time_sec": None,
+            }
+        else:
+            a = {
+                "audio_available": bool(audio_snap.mic_ok),
+                "audio_is_speaking": audio_snap.is_speaking,
+                "audio_rms_level": audio_snap.rms_level,
+                "audio_speech_time_sec": audio_snap.speech_time_sec,
+                "audio_silence_time_sec": audio_snap.silence_time_sec,
+            }
+        return {**v, **a}
+
+    def log(self, event: str, vision_snap=None, audio_snap=None, **payload) -> None:
         task = self.current_task()
         record = {
             "ts_utc": datetime.now(timezone.utc).isoformat(),
@@ -450,7 +418,7 @@ class SessionState:
             "trial_index": self.trial_index,
             "struggle_severity": self.behavior.active_severity,
             "event": event,
-            **self._vision_fields(vision_snap),
+            **self._sensor_fields(vision_snap, audio_snap),
             **payload,
         }
         with self.log_path.open("a", encoding="utf-8") as fh:
@@ -458,7 +426,7 @@ class SessionState:
 
 
 class SessionManager:
-    """In-memory registry of active sessions created by /admin."""
+    """In-memory registry of active participant and workspace sessions."""
 
     def __init__(self, cfg: dict, config_hash: str, git_commit: str) -> None:
         self.cfg = cfg
@@ -470,39 +438,48 @@ class SessionManager:
     def create_session(
         self,
         participant_id: str,
-        expertise_group: str = "auto",
+        expertise_group: str = "novice",
         demo_mode: bool = False,
+        use_vision: bool = False,
+        use_audio: bool = False,
+        show_sensors_panel: bool | None = None,
+        skip_practice: bool = False,
     ) -> SessionState:
         sid = uuid.uuid4().hex[:10]
         if demo_mode:
             sess = SessionState(
                 session_id=sid,
-                participant_id=participant_id or "DEMO",
+                participant_id=participant_id or "WORKSPACE",
                 cfg=self.cfg,
                 config_hash=self.config_hash,
                 git_commit=self.git_commit,
                 expertise_group="demo",
                 demo_mode=True,
+                use_vision=use_vision,
+                use_audio=use_audio,
+                show_sensors_panel=True if show_sensors_panel is None else show_sensors_panel,
             )
             self.sessions[sid] = sess
             return sess
 
-        override = expertise_group in {"novice", "intermediate"}
-        cond_order: list[str] = []
-        set_order: list[str] = []
-        if override:
-            cond_order, set_order = self.counter.next_schedule(self.cfg, participant_id, expertise_group)
+        exp = "intermediate" if expertise_group == "intermediate" else "novice"
+        cond_order, set_order = self.counter.next_schedule(self.cfg, participant_id, exp)
         sess = SessionState(
             session_id=sid,
             participant_id=participant_id,
             cfg=self.cfg,
             config_hash=self.config_hash,
             git_commit=self.git_commit,
-            expertise_group=expertise_group if override else "pending",
-            expertise_override=override,
+            expertise_group=exp,
             condition_order=cond_order,
             task_set_order=set_order,
             demo_mode=False,
+            use_vision=use_vision,
+            use_audio=use_audio,
+            show_sensors_panel=False if show_sensors_panel is None else show_sensors_panel,
+            stage="task" if skip_practice else "practice",
+            block_idx=0 if skip_practice else -1,
+            trial_index=1 if skip_practice else 0,
         )
         self.sessions[sid] = sess
         return sess

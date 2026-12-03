@@ -262,6 +262,30 @@ MONACO_HEAD_HTML = """
   }
 
   window.EmpathyMonaco = { create, setValue, getValue, applyAdaptation, dispose };
+
+  window.EmpathyTTS = {
+    speak(text) {
+      if (!text || !('speechSynthesis' in window)) return;
+      try {
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(text);
+        u.rate = 1.0;
+        u.pitch = 1.02;
+        const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+        const preferred = voices.find(v => /en/i.test(v.lang) && /(Aria|Jenny|Natural|Google US English|Zira|Samantha)/i.test(v.name))
+          || voices.find(v => /^en(-|_)/i.test(v.lang));
+        if (preferred) u.voice = preferred;
+        window.speechSynthesis.speak(u);
+      } catch (e) {
+        console.warn('TTS unavailable:', e);
+      }
+    },
+    stop() {
+      if ('speechSynthesis' in window) {
+        try { window.speechSynthesis.cancel(); } catch (_) {}
+      }
+    },
+  };
 })();
 </script>
 """
