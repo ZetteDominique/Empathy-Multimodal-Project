@@ -1,5 +1,5 @@
 # EMPATHY Term Project — Central Study & Prototype Configuration
-# All thresholds, timing, counterbalancing, Google Form links, and frozen message variants live here.
+# All thresholds, timing, counterbalancing, TTS voice, Google Form links, and frozen messages.
 
 app:
   title: "C Debugging Workspace"
@@ -8,8 +8,13 @@ app:
   admin_key_env: "EMPATHY_ADMIN_KEY"
   default_admin_key: "empathy-admin"
 
+# Natural neural female voice via edge-tts (cached to static/tts_cache/ for offline reuse)
+tts:
+  voice: "en-US-AvaNeural"    # options: en-US-AvaNeural, en-US-AriaNeural, en-US-JennyNeural, en-PH-RosaNeural
+  rate: "+0%"
+
 # Paste your team's Google Form URLs here (optional).
-# Supports {participant_id} and {block} placeholders if using Google Forms pre-filled links.
+# Supports {participant_id} and {block} placeholders for pre-filled Google Form links.
 google_forms:
   post_block_url: ""
   final_survey_url: ""
@@ -26,7 +31,6 @@ study:
 
   conditions: ["control", "verbal", "implicit"]
 
-  # All 6 permutations of the 3 conditions (counterbalanced within each expertise group)
   condition_orders:
     - ["control", "verbal", "implicit"]
     - ["control", "implicit", "verbal"]
@@ -35,14 +39,13 @@ study:
     - ["implicit", "control", "verbal"]
     - ["implicit", "verbal", "control"]
 
-  # 3-row Latin square for task-set assignment (rotated independently of condition order)
   task_set_orders:
     - ["A", "B", "C"]
     - ["B", "C", "A"]
     - ["C", "A", "B"]
 
 behavior:
-  # Respond on EVERY failed run (fail_streak_threshold=1, short 3s anti-spam cooldown)
+  # Respond on EVERY failed run (fail_streak_threshold=1, tiny 3s anti-spam guard)
   fail_streak_threshold: 1
   eq_window: 6
   eq_high_threshold: 0.50
@@ -63,9 +66,15 @@ behavior:
   idle_post_run_grace_sec: 15.0
   gaze_away_trigger_sec: 5.0
 
+  # Multimodal frustration triggers (toggle off easily if a lab room is noisy)
+  enable_facial_trigger: true
+  facial_cooldown_sec: 18.0
+  enable_vocal_trigger: true
+  vocal_cooldown_sec: 18.0
+
   # Intervention scheduler (identical across Control, Verbal, and Implicit)
   scheduler:
-    cooldown_sec: 3.0                 # short anti-spam guard; every failed run triggers feedback
+    cooldown_sec: 3.0
     max_interventions_per_task: 99
     guaranteed_first_failure: true
     productive_edit_reset_sec: 25.0
@@ -73,12 +82,16 @@ behavior:
 vision:
   camera_index: 0
   poll_interval_sec: 0.25
-  enable_blendshapes: true            # logged for exploratory analysis only; never a trigger
+  min_away_streak_sec: 1.5
+  brow_frustration_threshold: 0.42    # MediaPipe AU4 browDown score
+  brow_frustration_sec: 2.5           # sustained seconds before facial_frustration fires
+  enable_blendshapes: true
 
 audio:
   sample_rate: 16000
   block_duration_sec: 0.20
-  rms_speech_threshold: 0.015         # RMS above this counts as speech/sound (no audio ever saved)
+  speech_rms_threshold: 0.02          # adaptive noise floor also prevents aircon false triggers
+  burst_ratio: 3.2
 
 # Frozen, length-matched message bank.
 # Placeholders: {line_hint} (e.g. "line 6"), {short_reason}
@@ -109,6 +122,21 @@ messages:
       - "Paused on this task. Compare expected output with the logic at {line_hint}."
       - "Idle interval reached. Inspect {line_hint} and the compiler output."
       - "Taking a pause? Re-check the task prompt and {line_hint}."
+    facial_frustration:
+      - "Debugging check: review {line_hint} and compare with the expected output."
+      - "Inspect {line_hint} carefully before running the next test."
+      - "Check the syntax and logic near {line_hint}."
+      - "Review {line_hint} against the sample input and output."
+    vocal_frustration:
+      - "Debugging check: review {line_hint} and the compiler output below."
+      - "Inspect {line_hint} carefully before your next run."
+      - "Check the logic near {line_hint} against the expected output."
+      - "Review {line_hint} and the sample test case."
+    task_passed:
+      - "All tests passed."
+      - "Program compiled and passed all test cases."
+      - "Solution verified. All tests passed."
+      - "Build succeeded and all test cases passed."
 
   verbal:
     guaranteed_first_error:
@@ -136,3 +164,18 @@ messages:
       - "Taking a long pause on a tricky bug is totally okay, every coder needs quiet thinking time. Have a fresh look at the expected output and {line_hint}, you got this!"
       - "Feeling stuck for a bit can be frustrating, though stepping back often helps things click. Gently compare the prompt with {line_hint} whenever you are ready, you will figure it out!"
       - "Working through a tough spot takes patience, and it is normal for C bugs to need a pause. Take your time and check {line_hint} again, you are doing great!"
+    facial_frustration:
+      - "You look a little furrowed over that bug, and it is totally understandable when C is being stubborn. Take a quick breath and inspect {line_hint}, you are doing great!"
+      - "I can tell this one looks frustrating, and every programmer gets that same debugging frown sometimes. Slow down for a moment and look at {line_hint}, you got this!"
+      - "It looks like this bug is giving you a tough time, so do not be hard on yourself. Give {line_hint} one more calm look, you are closer than you think!"
+      - "You look pretty focused and a bit stressed over this line, which is completely normal in C. Take a breath and re-check {line_hint}, you can crack it!"
+    vocal_frustration:
+      - "Sounds like this bug is getting frustrating, and letting out a sigh is completely normal while debugging. Take a quick breath and inspect {line_hint}, you got this!"
+      - "I hear that frustration, and stubborn C errors really can test anyone's patience. Pause for a second and check {line_hint}, you will get it working!"
+      - "Sounds like that one is wearing on your nerves, which happens to every coder. Take a calm breath and look closely at {line_hint}, you are making real progress!"
+      - "That sounded like a tough moment, so remember you are doing fine. Step back briefly and review {line_hint}, you can figure this out!"
+    task_passed:
+      - "Awesome job! Your code compiled cleanly and passed every single test. Really well done!"
+      - "Nice work! You tracked down the bug and got all the tests passing. You should feel proud of that!"
+      - "Congratulations, you nailed it! Everything runs cleanly and passes all test cases. Keep up the great momentum!"
+      - "Way to push through that bug! Every test passed cleanly, awesome debugging!"

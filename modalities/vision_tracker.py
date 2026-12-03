@@ -1,12 +1,13 @@
 """Opt-in background webcam + MediaPipe FaceLandmarker tracker.
 
+Unifies head pose (yaw/pitch), gaze-away streak tracking (min_away_streak_sec),
+per-user gaze calibration, and AU4 brow-lowering facial frustration detection.
+
 Privacy guarantees (RA 10173):
   - Camera is never opened until explicitly started.
   - No raw frames or video are ever written to disk or transmitted.
-  - Only derived scalar indicators (gaze on/off screen, away duration/streaks,
-    head yaw/pitch, optional exploratory blendshapes) are exposed via VisionSnapshot.
-  - When the model or camera is unavailable, face/gaze fields report None (unknown)
-    rather than fabricated True values.
+  - Only derived scalar indicators are exposed via VisionSnapshot.
+  - When camera/model is unavailable, face/gaze fields report None (never fabricated True).
 """
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -35,24 +36,47 @@ class VisionSnapshot:
     model_loaded: bool = False
     face_detected: bool | None = None
     looking_at_screen: bool | None = None
+    head_yaw: float | None = None
+    head_pitch: float | None = None
     gaze_away_sec: float | None = None
-    away_streak_sec: float | None = None
-    longest_streak_sec: float | None = None
-    streak_count: int | None = None
+    current_gaze_away_sec: float | None = None
+    longest_gaze_away_sec: float | None = None
+    gaze_away_streak_count: int | None = None
     brow_down_score: float | None = None
     mouth_press_score: float | None = None
-    yaw_offset: float | None = None
-    pitch_offset: float | None = None
+    facial_frustration_sec: float = 0.0
+    facial_frustrated: bool = False
     calibrated: bool = False
     updated_at: float = 0.0
     error: str = ""
+
+    # Convenience aliases for backward compatibility
+    @property
+    def away_streak_sec(self) -> float | None:
+        return self.current_gaze_away_sec
+
+    @property
+    def longest_streak_sec(self) -> float | None:
+        return self.longest_gaze_away_sec
+
+    @property
+    def streak_count(self) -> int | None:
+        return self.gaze_away_streak_count
+
+    @property
+    def yaw_offset(self) -> float | None:
+        return self.head_yaw
+
+    @property
+    def pitch_offset(self) -> float | None:
+        return self.head_pitch
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 def compute_head_pose_ratios(landmarks) -> tuple[float, float] | None:
-    """Return signed (yaw_ratio, pitch_ratio) from MediaPipe 478 face landmarks."""
+    """Return signed (head_yaw, head_pitch) from MediaPipe 478 face landmarks."""
     if len(landmarks) <= 263:
         return None
     left_eye = landmarks[33]
@@ -85,6 +109,7 @@ def is_looking_at_screen(
 
 
 def extract_exploratory_blendshapes(detection) -> tuple[float | None, float | None]:
+    """Extract AU4 brow-lowering and mouth-press scores from MediaPipe face blendshapes."""
     bs_list = getattr(detection, "face_blendshapes", None)
     if not bs_list:
         return None, None
@@ -97,7 +122,7 @@ def extract_exploratory_blendshapes(detection) -> tuple[float | None, float | No
 
 
 class VisionTracker:
-    """Opt-in background webcam + MediaPipe face/gaze sampler."""
+    """Opt-in background webcam + MediaPipe face/head-pose/gaze-streak/AU4 sampler."""
 
     def __init__(
         self,
@@ -105,11 +130,17 @@ class VisionTracker:
         poll_interval_sec: float = 0.25,
         model_path: Path | None = None,
         enable_blendshapes: bool = True,
+        min_away_streak_sec: float = 1.5,
+        brow_frustration_threshold: float = 0.42,
+        brow_frustration_sec: float = 2.5,
     ) -> None:
         self.camera_index = camera_index
         self.poll_interval_sec = poll_interval_sec
         self.model_path = model_path
         self.enable_blendshapes = enable_blendshapes
+        self.min_away_streak_sec = min_away_streak_sec
+        self.brow_frustration_threshold = brow_frustration_threshold
+        self.brow_frustration_sec = brow_frustration_sec
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -118,8 +149,11 @@ class VisionTracker:
 
         self._cum_away_sec: float = 0.0
         self._away_since: float | None = None
+        self._current_streak_counted: bool = False
         self._longest_streak_sec: float = 0.0
         self._streak_count: int = 0
+
+        self._frust_since: float | None = None
 
         self._yaw_center: float = 0.0
         self._pitch_center: float = 0.22
@@ -151,8 +185,10 @@ class VisionTracker:
         with self._lock:
             self._cum_away_sec = 0.0
             self._away_since = None
+            self._current_streak_counted = False
             self._longest_streak_sec = 0.0
             self._streak_count = 0
+            self._frust_since = None
             if reset_calibration:
                 self._yaw_center = 0.0
                 self._pitch_center = 0.22
@@ -162,9 +198,11 @@ class VisionTracker:
                 self._calib_pitches.clear()
             if self._snapshot.model_loaded and self._snapshot.camera_ok:
                 self._snapshot.gaze_away_sec = 0.0
-                self._snapshot.away_streak_sec = 0.0
-                self._snapshot.longest_streak_sec = 0.0
-                self._snapshot.streak_count = 0
+                self._snapshot.current_gaze_away_sec = 0.0
+                self._snapshot.longest_gaze_away_sec = 0.0
+                self._snapshot.gaze_away_streak_count = 0
+                self._snapshot.facial_frustration_sec = 0.0
+                self._snapshot.facial_frustrated = False
 
     def begin_calibration(self) -> None:
         with self._lock:
@@ -197,19 +235,25 @@ class VisionTracker:
             streak = round(max(0.0, now - self._away_since), 2) if self._away_since is not None else 0.0
             total = round(self._cum_away_sec + streak, 2)
             longest = round(max(self._longest_streak_sec, streak), 2)
+            count = self._streak_count
+            if self._away_since is not None and not self._current_streak_counted and streak >= self.min_away_streak_sec:
+                count += 1
+            frust_sec = round(max(0.0, now - self._frust_since), 2) if self._frust_since is not None else 0.0
             return VisionSnapshot(
                 camera_ok=snap.camera_ok,
                 model_loaded=snap.model_loaded,
                 face_detected=snap.face_detected,
                 looking_at_screen=snap.looking_at_screen,
+                head_yaw=snap.head_yaw,
+                head_pitch=snap.head_pitch,
                 gaze_away_sec=total,
-                away_streak_sec=streak,
-                longest_streak_sec=longest,
-                streak_count=self._streak_count,
+                current_gaze_away_sec=streak,
+                longest_gaze_away_sec=longest,
+                gaze_away_streak_count=count,
                 brow_down_score=snap.brow_down_score,
                 mouth_press_score=snap.mouth_press_score,
-                yaw_offset=snap.yaw_offset,
-                pitch_offset=snap.pitch_offset,
+                facial_frustration_sec=frust_sec,
+                facial_frustrated=frust_sec >= self.brow_frustration_sec,
                 calibrated=self._calibrated,
                 updated_at=snap.updated_at,
                 error=snap.error,
@@ -222,13 +266,34 @@ class VisionTracker:
                 self._cum_away_sec = round(self._cum_away_sec + dur, 2)
                 self._longest_streak_sec = round(max(self._longest_streak_sec, dur), 2)
                 self._away_since = None
+                self._current_streak_counted = False
             return self._cum_away_sec, 0.0, self._longest_streak_sec, self._streak_count
         if self._away_since is None:
             self._away_since = now
-            self._streak_count += 1
+            self._current_streak_counted = False
         streak = round(max(0.0, now - self._away_since), 2)
+        if not self._current_streak_counted and streak >= self.min_away_streak_sec:
+            self._streak_count += 1
+            self._current_streak_counted = True
         longest = round(max(self._longest_streak_sec, streak), 2)
         return round(self._cum_away_sec + streak, 2), streak, longest, self._streak_count
+
+    def _update_frustration_locked(
+        self, looking: bool, brow: float | None, mouth: float | None, now: float
+    ) -> tuple[float, bool]:
+        # AU4 brow lowering (+ optional mouth press) while looking at screen
+        cue = False
+        if looking and brow is not None:
+            cue = (brow >= self.brow_frustration_threshold) or (
+                brow >= (self.brow_frustration_threshold * 0.8) and (mouth or 0.0) >= 0.40
+            )
+        if cue:
+            if self._frust_since is None:
+                self._frust_since = now
+            dur = round(max(0.0, now - self._frust_since), 2)
+            return dur, dur >= self.brow_frustration_sec
+        self._frust_since = None
+        return 0.0, False
 
     def _create_landmarker(self):
         if not (mp and mp_python and mp_vision and self.model_path and self.model_path.exists()):
@@ -295,30 +360,35 @@ class VisionTracker:
                         face_detected = True
                         ratios = compute_head_pose_ratios(detection.face_landmarks[0])
                         if ratios is not None:
-                            yaw, pitch = ratios
+                            raw_yaw, raw_pitch = ratios
                             with self._lock:
                                 if self._calibrating:
-                                    self._calib_yaws.append(yaw)
-                                    self._calib_pitches.append(pitch)
+                                    self._calib_yaws.append(raw_yaw)
+                                    self._calib_pitches.append(raw_pitch)
                                 yc, pc = self._yaw_center, self._pitch_center
-                            looking = is_looking_at_screen(yaw, pitch, yaw_center=yc, pitch_center=pc)
+                            looking = is_looking_at_screen(raw_yaw, raw_pitch, yaw_center=yc, pitch_center=pc)
+                            yaw = round(raw_yaw - yc, 4)
+                            pitch = round(raw_pitch - pc, 4)
                         brow, mouth = extract_exploratory_blendshapes(detection)
 
                     with self._lock:
                         total, streak, longest, count = self._update_away_locked(looking, now)
+                        frust_sec, frust_now = self._update_frustration_locked(looking, brow, mouth, now)
                         self._snapshot = VisionSnapshot(
                             camera_ok=True,
                             model_loaded=True,
                             face_detected=face_detected,
                             looking_at_screen=looking,
+                            head_yaw=yaw,
+                            head_pitch=pitch,
                             gaze_away_sec=total,
-                            away_streak_sec=streak,
-                            longest_streak_sec=longest,
-                            streak_count=count,
+                            current_gaze_away_sec=streak,
+                            longest_gaze_away_sec=longest,
+                            gaze_away_streak_count=count,
                             brow_down_score=brow,
                             mouth_press_score=mouth,
-                            yaw_offset=yaw,
-                            pitch_offset=pitch,
+                            facial_frustration_sec=frust_sec,
+                            facial_frustrated=frust_now,
                             calibrated=self._calibrated,
                             updated_at=now,
                             error="",

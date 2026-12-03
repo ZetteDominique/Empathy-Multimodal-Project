@@ -140,10 +140,11 @@ class SessionState:
     task_in_block: int = 0                   # 0 or 1 within a block
     trial_index: int = 0                     # 0 = practice, 1..6 = study
 
-    # Opt-in multimodal sensors
+    # Opt-in multimodal sensors & neural TTS voice
     use_vision: bool = False
     use_audio: bool = False
-    tts_enabled: bool = True                 # Spoken voice in Verbal Sympathy mode
+    tts_enabled: bool = True                 # Natural neural female voice in Verbal Sympathy mode
+    tts_voice: str = "en-US-AvaNeural"
 
     # Active task runtime state (persists across refreshes)
     current_code: str = ""
@@ -170,6 +171,7 @@ class SessionState:
 
     def __post_init__(self) -> None:
         self.behavior = BehaviorMonitor(self.cfg.get("behavior"))
+        self.tts_voice = str(self.cfg.get("tts", {}).get("voice", self.tts_voice))
         self._rng = random.Random(f"{self.participant_id}:{self.session_id}")
         RAW_DIR.mkdir(parents=True, exist_ok=True)
         safe_pid = "".join(c for c in self.participant_id if c.isalnum() or c in "-_") or "anon"
@@ -358,14 +360,16 @@ class SessionState:
                 "vision_camera_ok": None,
                 "face_detected": None,
                 "looking_at_screen": None,
+                "head_yaw": None,
+                "head_pitch": None,
                 "gaze_away_sec": None,
-                "away_streak_sec": None,
-                "longest_streak_sec": None,
-                "streak_count": None,
-                "yaw_offset": None,
-                "pitch_offset": None,
+                "current_gaze_away_sec": None,
+                "longest_gaze_away_sec": None,
+                "gaze_away_streak_count": None,
                 "brow_down_score": None,
                 "mouth_press_score": None,
+                "facial_frustration_sec": None,
+                "facial_frustrated": None,
             }
         else:
             v = {
@@ -373,31 +377,41 @@ class SessionState:
                 "vision_camera_ok": vision_snap.camera_ok,
                 "face_detected": vision_snap.face_detected,
                 "looking_at_screen": vision_snap.looking_at_screen,
+                "head_yaw": getattr(vision_snap, "head_yaw", None),
+                "head_pitch": getattr(vision_snap, "head_pitch", None),
                 "gaze_away_sec": vision_snap.gaze_away_sec,
-                "away_streak_sec": getattr(vision_snap, "away_streak_sec", None),
-                "longest_streak_sec": getattr(vision_snap, "longest_streak_sec", None),
-                "streak_count": getattr(vision_snap, "streak_count", None),
-                "yaw_offset": getattr(vision_snap, "yaw_offset", None),
-                "pitch_offset": getattr(vision_snap, "pitch_offset", None),
+                "current_gaze_away_sec": getattr(vision_snap, "current_gaze_away_sec", None),
+                "longest_gaze_away_sec": getattr(vision_snap, "longest_gaze_away_sec", None),
+                "gaze_away_streak_count": getattr(vision_snap, "gaze_away_streak_count", None),
                 "brow_down_score": getattr(vision_snap, "brow_down_score", None),
                 "mouth_press_score": getattr(vision_snap, "mouth_press_score", None),
+                "facial_frustration_sec": getattr(vision_snap, "facial_frustration_sec", None),
+                "facial_frustrated": getattr(vision_snap, "facial_frustrated", None),
             }
 
         if not self.use_audio or audio_snap is None:
             a = {
                 "audio_available": False,
-                "audio_is_speaking": None,
+                "audio_speaking": None,
                 "audio_rms_level": None,
-                "audio_speech_time_sec": None,
-                "audio_silence_time_sec": None,
+                "audio_noise_floor_rms": None,
+                "audio_zcr": None,
+                "audio_speech_sec": None,
+                "audio_silence_sec": None,
+                "audio_vocal_burst": None,
+                "audio_vocal_burst_count": None,
             }
         else:
             a = {
                 "audio_available": bool(audio_snap.mic_ok),
-                "audio_is_speaking": audio_snap.is_speaking,
-                "audio_rms_level": audio_snap.rms_level,
-                "audio_speech_time_sec": audio_snap.speech_time_sec,
-                "audio_silence_time_sec": audio_snap.silence_time_sec,
+                "audio_speaking": audio_snap.speaking if audio_snap.mic_ok else None,
+                "audio_rms_level": audio_snap.rms_level if audio_snap.mic_ok else None,
+                "audio_noise_floor_rms": getattr(audio_snap, "noise_floor_rms", None) if audio_snap.mic_ok else None,
+                "audio_zcr": getattr(audio_snap, "zcr", None) if audio_snap.mic_ok else None,
+                "audio_speech_sec": audio_snap.speech_sec if audio_snap.mic_ok else None,
+                "audio_silence_sec": audio_snap.silence_sec if audio_snap.mic_ok else None,
+                "audio_vocal_burst": getattr(audio_snap, "vocal_frustration_burst", None) if audio_snap.mic_ok else None,
+                "audio_vocal_burst_count": getattr(audio_snap, "vocal_burst_count", None) if audio_snap.mic_ok else None,
             }
         return {**v, **a}
 

@@ -1,4 +1,7 @@
-"""NiceGUI C Debugging Workspace: direct workbench, blinded study sessions, live sensors, TTS, and /admin."""
+"""NiceGUI C Debugging Workspace: direct workbench, blinded study sessions, neural female TTS,
+live Vision+Audio sensors with frustration cues, inline Monaco adaptations, and /admin console.
+"""
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,7 @@ from c_core.gcc_explainer import explain_result
 from c_core.tasks import TASKS
 from modalities.audio_tracker import AudioTracker
 from modalities.behavior import StruggleDecision
+from modalities.tts_engine import FEMALE_VOICES, synthesize_to_url
 from modalities.vision_tracker import VisionTracker
 from study.session import (
     CONDITION_DEBRIEF_LABELS,
@@ -38,13 +42,17 @@ VISION_TRACKER = VisionTracker(
     poll_interval_sec=float(vision_cfg.get("poll_interval_sec", 0.25)),
     model_path=FACE_MODEL_PATH if FACE_MODEL_PATH.exists() else None,
     enable_blendshapes=bool(vision_cfg.get("enable_blendshapes", True)),
+    min_away_streak_sec=float(vision_cfg.get("min_away_streak_sec", 1.5)),
+    brow_frustration_threshold=float(vision_cfg.get("brow_frustration_threshold", 0.42)),
+    brow_frustration_sec=float(vision_cfg.get("brow_frustration_sec", 2.5)),
 )
 
 audio_cfg = CFG.get("audio", {})
 AUDIO_TRACKER = AudioTracker(
     sample_rate=int(audio_cfg.get("sample_rate", 16000)),
     block_duration_sec=float(audio_cfg.get("block_duration_sec", 0.20)),
-    rms_speech_threshold=float(audio_cfg.get("rms_speech_threshold", 0.015)),
+    speech_rms_threshold=float(audio_cfg.get("speech_rms_threshold", 0.02)),
+    burst_ratio=float(audio_cfg.get("burst_ratio", 3.2)),
 )
 
 
@@ -54,23 +62,37 @@ def _format_mmss(sec: int) -> str:
 
 
 def _vision_snap_for(session: SessionState):
-    if not session.use_vision:
-        return None
-    return VISION_TRACKER.get_snapshot()
+    return VISION_TRACKER.get_snapshot() if session.use_vision else None
 
 
 def _audio_snap_for(session: SessionState):
-    if not session.use_audio:
-        return None
-    return AUDIO_TRACKER.get_snapshot()
-
-
-def _tts_speak(text: str) -> None:
-    ui.run_javascript(f"window.EmpathyTTS && window.EmpathyTTS.speak({json.dumps(text)});")
+    return AUDIO_TRACKER.get_snapshot() if session.use_audio else None
 
 
 def _tts_stop() -> None:
     ui.run_javascript("window.EmpathyTTS && window.EmpathyTTS.stop();")
+
+
+def _schedule_female_voice(session: SessionState, text: str, avatar_id: str | None) -> None:
+    """Synthesize natural female neural voice (edge-tts, cached offline) and play it on the active client."""
+    client = ui.context.client
+    voice = session.tts_voice
+    rate = str(CFG.get("tts", {}).get("rate", "+0%"))
+
+    async def _run() -> None:
+        url = await synthesize_to_url(text, voice=voice, rate=rate)
+        if session.behavior.muted or not session.tts_enabled:
+            return
+        try:
+            with client:
+                ui.run_javascript(
+                    f"window.EmpathyTTS && window.EmpathyTTS.playUrl("
+                    f"{json.dumps(url)}, {json.dumps(text)}, {json.dumps(avatar_id)});"
+                )
+        except Exception:
+            pass
+
+    asyncio.create_task(_run())
 
 
 def _sync_hardware(session: SessionState) -> None:
@@ -170,6 +192,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
     is_practice = (not session.demo_mode) and (session.stage == "practice" or session.block_idx < 0)
     assistant_name = CFG.get("app", {}).get("assistant_name", "Debbie")
     client_tag = f"ed_{session.session_id}_{int(time.time() * 1000) % 100000}"
+    avatar_id = f"av_{client_tag}"
 
     refs: dict = {
         "editor": None,
@@ -178,7 +201,37 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         "output_box": None,
         "chat_box": None,
         "focus_banner": None,
+        "struggle_lbl": None,
+        "last_trigger_name": "none",
+        "awaiting_recovery": False,
     }
+
+    def maybe_log_recovery(action: str) -> None:
+        """Log time-to-first-action (edit/run) right after an intervention (objective annoyance/recovery DV)."""
+        if refs["awaiting_recovery"] and session.last_intervention_mono is not None:
+            refs["awaiting_recovery"] = False
+            lat_ms = int(max(0.0, (time.monotonic() - session.last_intervention_mono) * 1000))
+            session.log(
+                "post_intervention_recovery",
+                vision_snap=_vision_snap_for(session),
+                audio_snap=_audio_snap_for(session),
+                action=action,
+                recovery_latency_ms=lat_ms,
+                last_intervention_id=session.last_intervention_id,
+            )
+
+    def refresh_struggle_meter() -> None:
+        lbl = refs.get("struggle_lbl")
+        if lbl is None:
+            return
+        bm = session.behavior
+        lbl.set_text(
+            f"Severity: L{bm.active_severity} / 3\n"
+            f"Fail Streak: {bm.fail_streak} (same err: {bm.same_error_streak})\n"
+            f"Jadud EQ: {bm.rolling_eq:.2f}\n"
+            f"Undos (5s): {len(bm.undo_times)}\n"
+            f"Last Trigger: {refs['last_trigger_name']}"
+        )
 
     def apply_focus_mode_chrome(level: int) -> None:
         in_focus = (cond == "implicit") and (level >= 3) and (not session.behavior.muted)
@@ -219,9 +272,23 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 "mismatch": ("WRONG OUTPUT", "bg-amber-100 text-amber-800 border-amber-200"),
             }
             tag_txt, tag_cls = badge_map.get(outcome, (outcome.upper(), "bg-slate-100 text-slate-800"))
-            with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-2"):
+            with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-1"):
                 ui.label(tag_txt).classes(f"text-xs font-bold px-2.5 py-0.5 rounded border {tag_cls}")
                 ui.label(f"{test_summary}  ·  {timing}").classes("text-xs font-mono text-slate-500")
+
+            # Compact test-case status pills (shows sample vs hidden pass/fail without leaking hidden inputs)
+            if res["compiled"] and res["tests_total"] > 0:
+                ran_by_name = {tc["name"]: tc for tc in res["tests"]}
+                with ui.row().classes("w-full gap-1.5 flex-wrap mb-1.5"):
+                    for tc_def in task.tests:
+                        name = tc_def["name"]
+                        ran = ran_by_name.get(name)
+                        if ran is None:
+                            ui.label(f"• {name}").classes("text-[11px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-500")
+                        elif ran["passed"]:
+                            ui.label(f"✓ {name}").classes("text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200")
+                        else:
+                            ui.label(f"✗ {name}").classes("text-[11px] font-mono px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200")
 
             # Implicit Readability Adaptation (Severity >= 2): plain-language error + character diff
             show_simplified = (
@@ -262,9 +329,12 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 with ui.expansion("Show full compiler / raw output").classes("w-full text-xs text-slate-600 border border-slate-200 rounded"):
                     ui.label(raw_text).classes("w-full whitespace-pre-wrap font-mono text-xs text-slate-700 p-2 overflow-x-auto")
             else:
-                ui.label(raw_text).classes(
-                    "w-full whitespace-pre-wrap font-mono text-xs bg-slate-50 border border-slate-200 rounded p-3 text-slate-800 overflow-x-auto"
+                box_cls = (
+                    "w-full whitespace-pre-wrap font-mono text-xs bg-emerald-50 border border-emerald-200 rounded p-3 text-emerald-950 overflow-x-auto"
+                    if outcome == "pass"
+                    else "w-full whitespace-pre-wrap font-mono text-xs bg-slate-50 border border-slate-200 rounded p-3 text-slate-800 overflow-x-auto"
                 )
+                ui.label(raw_text).classes(box_cls)
 
     def render_assistant_panel() -> None:
         box = refs["chat_box"]
@@ -283,7 +353,8 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 return
             for idx, msg in enumerate(visible_msgs[-4:]):
                 is_latest = idx == len(visible_msgs[-4:]) - 1
-                with ui.card().classes("w-full p-3 bg-slate-50 border border-slate-200 shadow-none rounded-lg gap-1"):
+                card_bg = "bg-emerald-50 border-emerald-200" if msg.get("kind") == "congrats" else "bg-slate-50 border-slate-200"
+                with ui.card().classes(f"w-full p-3 border shadow-none rounded-lg gap-1 {card_bg}"):
                     with ui.row().classes("w-full items-center justify-between"):
                         ui.label(assistant_name).classes("text-xs font-semibold text-slate-700")
                         if is_latest:
@@ -291,7 +362,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                 if cond == "verbal" and session.tts_enabled:
                                     ui.button(
                                         icon="volume_up",
-                                        on_click=lambda t=msg["text"]: _tts_speak(t),
+                                        on_click=lambda t=msg["text"]: _schedule_female_voice(session, t, avatar_id),
                                     ).props("flat dense round size=xs color=primary").tooltip("Replay voice")
 
                                 def dismiss(m=msg) -> None:
@@ -314,11 +385,39 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                 ui.button("Dismiss", on_click=dismiss).props("flat dense size=xs color=grey")
                     ui.label(msg["text"]).classes("text-sm text-slate-800 leading-relaxed")
 
+    def deliver_congrats() -> None:
+        """Condition-specific positive feedback when all tests pass."""
+        if is_practice or session.behavior.muted or cond not in ("control", "verbal"):
+            return
+        msg_id, text = session.pick_message(cond, "task_passed", "", None)
+        now = time.monotonic()
+        session.chat_history.append({
+            "id": msg_id,
+            "text": text,
+            "kind": "congrats",
+            "shown_mono": now,
+            "dismissed": False,
+        })
+        spoke_tts = False
+        if cond == "verbal" and session.tts_enabled:
+            _schedule_female_voice(session, text, avatar_id)
+            spoke_tts = True
+        session.log(
+            "congrats_shown",
+            vision_snap=_vision_snap_for(session),
+            audio_snap=_audio_snap_for(session),
+            message_id=msg_id,
+            message_text=text,
+            spoke_tts=spoke_tts,
+        )
+        render_assistant_panel()
+
     def deliver_decision(decision: StruggleDecision, run_result: dict | None = None, explanation=None) -> None:
         if not decision.detected:
             return
         v_snap = _vision_snap_for(session)
         a_snap = _audio_snap_for(session)
+        refs["last_trigger_name"] = decision.trigger
         session.log(
             "struggle_detected",
             vision_snap=v_snap,
@@ -330,25 +429,27 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             suppressed_reason=decision.suppressed_reason,
             signals=decision.signals,
         )
+        refresh_struggle_meter()
         if not decision.should_intervene:
             return
 
         outcome = compute_adaptation(session, decision, run_result, explanation)
         now = time.monotonic()
         session.last_intervention_mono = now
+        refs["awaiting_recovery"] = True
 
         if outcome.condition in ("control", "verbal") and outcome.message_text:
             session.last_intervention_id = outcome.message_id
             session.chat_history.append({
                 "id": outcome.message_id,
                 "text": outcome.message_text,
+                "kind": "struggle",
                 "shown_mono": now,
                 "dismissed": False,
             })
-            # Speak aloud ONLY in Verbal Sympathy mode (Control is neutral written text)
             spoke_tts = False
             if outcome.condition == "verbal" and session.tts_enabled and not session.behavior.muted:
-                _tts_speak(outcome.message_text)
+                _schedule_female_voice(session, outcome.message_text, avatar_id)
                 spoke_tts = True
             session.log(
                 "intervention_shown",
@@ -360,6 +461,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 message_id=outcome.message_id,
                 message_text=outcome.message_text,
                 spoke_tts=spoke_tts,
+                tts_voice=session.tts_voice if spoke_tts else None,
                 adaptation_level=0,
             )
             render_assistant_panel()
@@ -368,8 +470,9 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             session.active_adaptation_level = outcome.adaptation_level
             session.active_highlight_line = outcome.target_line
             session.last_intervention_id = f"implicit:L{outcome.adaptation_level}"
+            marker_text = explanation.plain if (explanation and outcome.adaptation_level >= 2) else None
             if refs["editor"] is not None:
-                refs["editor"].apply_adaptation(outcome.adaptation_level, outcome.target_line)
+                refs["editor"].apply_adaptation(outcome.adaptation_level, outcome.target_line, marker_text)
             apply_focus_mode_chrome(outcome.adaptation_level)
             render_output_panel()
             session.log(
@@ -388,9 +491,10 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         session.active_adaptation_level = 0
         session.active_highlight_line = None
         if refs["editor"] is not None:
-            refs["editor"].apply_adaptation(0, None)
+            refs["editor"].apply_adaptation(0, None, None)
         apply_focus_mode_chrome(0)
         render_output_panel()
+        refresh_struggle_meter()
         if log_event_name:
             session.log(log_event_name, vision_snap=_vision_snap_for(session), audio_snap=_audio_snap_for(session))
 
@@ -398,6 +502,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         if session.paused:
             ui.notify("Session is paused by the researcher.", type="warning")
             return
+        maybe_log_recovery("run")
         if refs["editor"] is not None and code_override is None:
             code = await refs["editor"].get_code()
         else:
@@ -447,7 +552,9 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         if result["outcome"] == "pass":
             _tts_stop()
             session.task_solved = True
+            refs["last_trigger_name"] = "task_passed"
             clear_implicit_ui()
+            deliver_congrats()
             if not session.demo_mode and refs.get("next_btn") is not None:
                 refs["next_btn"].set_visibility(True)
             ui.notify("All tests passed!", type="positive")
@@ -455,9 +562,11 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             render_output_panel()
             if cond == "implicit" and session.active_adaptation_level >= 1 and not session.behavior.muted:
                 session.active_highlight_line = target_line
+                marker = explanation.plain if (explanation and session.active_adaptation_level >= 2) else None
                 if refs["editor"] is not None:
-                    refs["editor"].apply_adaptation(session.active_adaptation_level, target_line)
+                    refs["editor"].apply_adaptation(session.active_adaptation_level, target_line, marker)
             deliver_decision(decision, run_result=result, explanation=explanation)
+        refresh_struggle_meter()
 
     # ---------- Window Frame Layout ----------
     with ui.card().classes(
@@ -480,13 +589,11 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     ui.label(stage_txt).classes("text-xs px-2.5 py-0.5 rounded-full bg-slate-700 text-slate-200")
 
             with ui.row().classes("items-center gap-2.5"):
-                # Countdown timer (blinded study sessions only)
                 timer_lbl = ui.label(_format_mmss(session.seconds_remaining())).classes(
                     "text-xs font-mono font-semibold px-2.5 py-1 rounded bg-slate-800 text-slate-100"
                 )
                 timer_lbl.set_visibility(not session.demo_mode)
 
-                # Mute Assistant toggle (behavioral annoyance DV — present in all study conditions & workspace)
                 if not is_practice:
                     def toggle_mute() -> None:
                         new_muted = not session.behavior.muted
@@ -548,11 +655,10 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             ui.label("Focus view active around the highlighted line.")
             ui.button("Show full view", on_click=lambda: clear_implicit_ui("focus_view_exited")).props("flat dense size=xs color=primary")
 
-        # Main Body (stacks vertically on narrow panes, side-by-side on desktop)
+        # Main Body
         with ui.row().classes("w-full gap-4 p-4 items-start flex-col lg:flex-row lg:flex-nowrap"):
             # Left Main Column
             with ui.column().classes("w-full lg:flex-1 min-w-0 gap-3"):
-                # Task selector (Direct / Demo mode only — hidden in blinded participant sessions)
                 if session.demo_mode:
                     task_opts = {tid: f"{t.task_set}: {t.title}" for tid, t in TASKS.items()}
                     def on_task_sel(e) -> None:
@@ -581,6 +687,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 # Monaco C Editor
                 def on_edit(data: dict) -> None:
                     now = time.monotonic()
+                    maybe_log_recovery("edit")
                     ins, dels = int(data.get("inserted", 0)), int(data.get("deleted", 0))
                     line = data.get("cursor_line")
                     session.current_code = data.get("code", session.current_code)
@@ -595,6 +702,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
 
                 def on_undo(data: dict) -> None:
                     now = time.monotonic()
+                    maybe_log_recovery("undo")
                     line = data.get("cursor_line")
                     session.current_code = data.get("code", session.current_code)
                     dec = session.behavior.record_undo(now, cursor_line=line)
@@ -605,6 +713,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                         cursor_line=line, undos_in_window=dec.signals.get("undos_in_window"),
                     )
                     deliver_decision(dec, session.last_run_result, session.last_explanation)
+                    refresh_struggle_meter()
 
                 def on_redo(data: dict) -> None:
                     session.current_code = data.get("code", session.current_code)
@@ -623,7 +732,12 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
 
                 def on_editor_ready() -> None:
                     if cond == "implicit" and session.active_adaptation_level > 0 and not session.behavior.muted:
-                        editor.apply_adaptation(session.active_adaptation_level, session.active_highlight_line)
+                        marker = (
+                            session.last_explanation.plain
+                            if (session.last_explanation and session.active_adaptation_level >= 2)
+                            else None
+                        )
+                        editor.apply_adaptation(session.active_adaptation_level, session.active_highlight_line, marker)
                         apply_focus_mode_chrome(session.active_adaptation_level)
 
                 editor = MonacoEditor(
@@ -640,7 +754,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 )
                 refs["editor"] = editor
 
-                # Action Row: Compile & Run + Condition Toggle (Direct/Demo mode only)
+                # Action Row
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     with ui.row().classes("items-center gap-2 flex-wrap"):
                         run_btn = ui.button("Compile & Run", on_click=lambda: handle_run(), color="primary").props("icon=play_arrow")
@@ -692,8 +806,8 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     refs["output_box"] = output_box
                     render_output_panel()
 
-            # Right Side Column: SENSORS Card (Vision + Audio) + Assistant Card
-            show_right = session.show_sensors_panel or (not is_practice and cond in ("control", "verbal"))
+            # Right Side Column: SENSORS + Struggle Inspector (Demo) + Assistant Card
+            show_right = session.show_sensors_panel or session.demo_mode or (not is_practice and cond in ("control", "verbal"))
             sensor_labels: dict[str, ui.label] = {}
 
             if show_right:
@@ -712,27 +826,52 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                         AUDIO_TRACKER.reset()
                                     ui.button("Reset", on_click=reset_sensors).props("flat dense size=xs color=grey")
 
-                            # VISION section
-                            with ui.row().classes("w-full items-center justify-between"):
+                            # VISION section + 1-click 3s Gaze Calibration
+                            with ui.row().classes("w-full items-center justify-between gap-1"):
                                 ui.label("VISION").classes("text-[11px] font-semibold uppercase tracking-wider text-slate-500")
-                                if session.demo_mode:
-                                    def toggle_cam(e) -> None:
-                                        session.use_vision = bool(e.value)
-                                        if session.use_vision:
-                                            VISION_TRACKER.start()
-                                            VISION_TRACKER.reset(reset_calibration=False)
-                                        else:
-                                            VISION_TRACKER.stop()
-                                    ui.switch("Cam", value=session.use_vision, on_change=toggle_cam).props("dense size=xs")
+                                with ui.row().classes("items-center gap-1"):
+                                    if session.demo_mode:
+                                        cal_btn = ui.button("Calibrate (3s)").props("flat dense size=xs color=primary")
+
+                                        def start_calib() -> None:
+                                            if not session.use_vision:
+                                                ui.notify("Turn on Cam first to calibrate gaze.", type="warning")
+                                                return
+                                            VISION_TRACKER.begin_calibration()
+                                            cal_btn.set_text("Look at screen...")
+                                            cal_btn.disable()
+
+                                            def finish_calib() -> None:
+                                                ok = VISION_TRACKER.finish_calibration()
+                                                cal_btn.set_text("Calibrate (3s)")
+                                                cal_btn.enable()
+                                                ui.notify(
+                                                    "Gaze calibrated! Yaw & Pitch centered." if ok else "No face detected during calibration.",
+                                                    type="positive" if ok else "warning",
+                                                )
+
+                                            ui.timer(3.0, finish_calib, once=True)
+
+                                        cal_btn.on_click(start_calib)
+
+                                        def toggle_cam(e) -> None:
+                                            session.use_vision = bool(e.value)
+                                            if session.use_vision:
+                                                VISION_TRACKER.start()
+                                                VISION_TRACKER.reset(reset_calibration=False)
+                                            else:
+                                                VISION_TRACKER.stop()
+
+                                        ui.switch("Cam", value=session.use_vision, on_change=toggle_cam).props("dense size=xs")
 
                             sensor_labels["v_status"] = ui.label("Status: Camera Off").classes("text-xs font-mono text-slate-600")
                             sensor_labels["v_details"] = ui.label(
-                                "Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --"
+                                "Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --\nBrow (AU4): --"
                             ).classes("text-xs font-mono text-slate-700 whitespace-pre-line leading-relaxed")
 
                             ui.separator().classes("my-1")
 
-                            # AUDIO section (RMS only, never recorded)
+                            # AUDIO section (RMS + adaptive noise floor + vocal burst)
                             with ui.row().classes("w-full items-center justify-between"):
                                 ui.label("AUDIO").classes("text-[11px] font-semibold uppercase tracking-wider text-slate-500")
                                 if session.demo_mode:
@@ -746,15 +885,15 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                     ui.switch("Mic", value=session.use_audio, on_change=toggle_mic).props("dense size=xs")
 
                             sensor_labels["a_details"] = ui.label(
-                                "Status: Mic Off\nRMS Level: --\nSpeech Time: --\nSilence Time: --"
+                                "Status: Mic Off\nRMS Level: --\nSpeech Time: --\nSilence Time: --\nVocal Bursts: --"
                             ).classes("text-xs font-mono text-slate-700 whitespace-pre-line leading-relaxed")
 
-                    # Assistant Card (shown ONLY in Control & Verbal — NEVER in Implicit or Practice)
+                    # Assistant Card (ONLY in Control & Verbal — NEVER in Implicit or Practice)
                     if not is_practice and cond in ("control", "verbal"):
                         with ui.card().classes("w-full p-4 border border-slate-200 shadow-none rounded-lg bg-white gap-3"):
                             with ui.row().classes("w-full items-center justify-between"):
                                 with ui.row().classes("items-center gap-2.5"):
-                                    ui.avatar(assistant_name[0], color="primary", text_color="white", size="sm")
+                                    ui.avatar(assistant_name[0], color="primary", text_color="white", size="sm").props(f'id="{avatar_id}"')
                                     with ui.column().classes("gap-0"):
                                         ui.label(assistant_name).classes("text-sm font-bold text-slate-800 leading-tight")
                                         ui.label("Coding Assistant").classes("text-[11px] text-slate-500 leading-tight")
@@ -764,10 +903,32 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                         if not session.tts_enabled:
                                             _tts_stop()
                                     ui.switch("Voice", value=session.tts_enabled, on_change=toggle_tts).props("dense size=xs")
+
+                            # Female neural voice picker (Direct/Demo mode only — hidden from study participants)
+                            if session.demo_mode and cond == "verbal":
+                                def on_voice_change(e) -> None:
+                                    session.tts_voice = str(e.value)
+                                    _schedule_female_voice(session, "Hi, I am Debbie. Ready to debug together!", avatar_id)
+                                ui.select(
+                                    FEMALE_VOICES,
+                                    value=session.tts_voice if session.tts_voice in FEMALE_VOICES else "en-US-AvaNeural",
+                                    label="Female Neural Voice",
+                                    on_change=on_voice_change,
+                                ).props("dense outlined").classes("w-full text-xs")
+
                             ui.separator()
                             chat_box = ui.column().classes("w-full gap-2")
                             refs["chat_box"] = chat_box
                             render_assistant_panel()
+
+                    # Live Struggle Engine Inspector (Direct/Demo mode ONLY — great for Week 14 presentation)
+                    if session.demo_mode:
+                        with ui.card().classes("w-full p-3 border border-slate-200 shadow-none rounded-lg bg-slate-50 gap-1") as mcard:
+                            refs["focus_chrome"].append(mcard)
+                            ui.label("STRUGGLE ENGINE (DEMO)").classes("text-[11px] font-bold uppercase tracking-wider text-slate-500")
+                            struggle_lbl = ui.label("").classes("text-xs font-mono text-slate-700 whitespace-pre-line leading-relaxed")
+                            refs["struggle_lbl"] = struggle_lbl
+                            refresh_struggle_meter()
 
     def refresh_sensors_ui() -> None:
         if not sensor_labels:
@@ -776,49 +937,56 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             sensor_labels["v_status"].set_text("Status: Camera Off (opt-in)")
             sensor_labels["v_status"].classes(replace="text-xs font-mono text-slate-500")
             sensor_labels["v_details"].set_text(
-                "Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --"
+                "Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --\nBrow (AU4): --"
             )
         else:
             vs = VISION_TRACKER.get_snapshot()
             if not vs.camera_ok:
                 sensor_labels["v_status"].set_text(f"Status: Camera Offline ({vs.error or 'unavailable'})")
                 sensor_labels["v_status"].classes(replace="text-xs font-mono text-rose-600")
-                sensor_labels["v_details"].set_text("Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --")
+                sensor_labels["v_details"].set_text("Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --\nBrow (AU4): --")
             elif not vs.model_loaded:
                 sensor_labels["v_status"].set_text("Status: Model Missing")
                 sensor_labels["v_status"].classes(replace="text-xs font-mono text-amber-700")
             else:
                 if vs.face_detected is False:
                     st_txt, st_cls = "Status: No Face Detected", "text-xs font-mono text-amber-700"
+                elif vs.facial_frustrated:
+                    st_txt, st_cls = "Status: Frustrated (AU4 Furrow)", "text-xs font-mono text-rose-600 font-semibold"
                 elif vs.looking_at_screen:
                     st_txt, st_cls = "Status: Looking at Screen", "text-xs font-mono text-emerald-700"
                 else:
                     st_txt, st_cls = "Status: Looking Away", "text-xs font-mono text-amber-700"
                 sensor_labels["v_status"].set_text(st_txt)
                 sensor_labels["v_status"].classes(replace=st_cls)
-                yaw_s = f"{vs.yaw_offset:+.2f}" if vs.yaw_offset is not None else "--"
-                pit_s = f"{vs.pitch_offset:+.2f}" if vs.pitch_offset is not None else "--"
+                yaw_s = f"{vs.head_yaw:+.2f}" if vs.head_yaw is not None else "--"
+                pit_s = f"{vs.head_pitch:+.2f}" if vs.head_pitch is not None else "--"
+                brow_s = f"{vs.brow_down_score:.2f}" if vs.brow_down_score is not None else "--"
+                if vs.facial_frustration_sec > 0:
+                    brow_s += f" ({vs.facial_frustration_sec:.1f}s)"
                 sensor_labels["v_details"].set_text(
                     f"Away Total: {vs.gaze_away_sec or 0.0:.1f}s\n"
-                    f"Current Streak: {vs.away_streak_sec or 0.0:.1f}s\n"
-                    f"Longest Streak: {vs.longest_streak_sec or 0.0:.1f}s\n"
-                    f"Streak Count: #{vs.streak_count or 0}\n"
+                    f"Current Streak: {vs.current_gaze_away_sec or 0.0:.1f}s\n"
+                    f"Longest Streak: {vs.longest_gaze_away_sec or 0.0:.1f}s\n"
+                    f"Streak Count: #{vs.gaze_away_streak_count or 0}\n"
                     f"Head Yaw: {yaw_s}\n"
-                    f"Head Pitch: {pit_s}"
+                    f"Head Pitch: {pit_s}\n"
+                    f"Brow (AU4): {brow_s}"
                 )
 
         if not session.use_audio:
-            sensor_labels["a_details"].set_text("Status: Mic Off (opt-in)\nRMS Level: --\nSpeech Time: --\nSilence Time: --")
+            sensor_labels["a_details"].set_text("Status: Mic Off (opt-in)\nRMS Level: --\nSpeech Time: --\nSilence Time: --\nVocal Bursts: --")
         else:
             aus = AUDIO_TRACKER.get_snapshot()
             if not aus.mic_ok:
-                sensor_labels["a_details"].set_text(f"Status: Mic Offline ({aus.error or 'unavailable'})\nRMS Level: --\nSpeech Time: --\nSilence Time: --")
+                sensor_labels["a_details"].set_text(f"Status: Mic Offline ({aus.error or 'unavailable'})\nRMS Level: --\nSpeech Time: --\nSilence Time: --\nVocal Bursts: --")
             else:
                 sensor_labels["a_details"].set_text(
                     f"Status: {aus.status_label}\n"
-                    f"RMS Level: {aus.rms_level or 0.0:.4f}\n"
-                    f"Speech Time: {aus.speech_time_sec or 0.0:.1f}s\n"
-                    f"Silence Time: {aus.silence_time_sec or 0.0:.1f}s"
+                    f"RMS Level: {aus.rms_level:.4f} (floor {aus.noise_floor_rms:.4f})\n"
+                    f"Speech Time: {aus.speech_sec:.1f}s\n"
+                    f"Silence Time: {aus.silence_sec:.1f}s\n"
+                    f"Vocal Bursts: #{aus.vocal_burst_count}"
                 )
 
     timed_out_guard = {"done": False}
@@ -843,7 +1011,16 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 return
 
         now = time.monotonic()
-        idle_dec = session.behavior.check_idle(now, vision_snapshot=_vision_snap_for(session))
+        v_snap = _vision_snap_for(session)
+        a_snap = _audio_snap_for(session)
+
+        # Check facial (AU4 brow furrow) & vocal (sigh/outburst) frustration triggers
+        mm_dec = session.behavior.check_multimodal_frustration(now, v_snap, a_snap)
+        if mm_dec.detected:
+            deliver_decision(mm_dec, session.last_run_result, session.last_explanation)
+
+        # Check gaze-gated idle trigger
+        idle_dec = session.behavior.check_idle(now, vision_snapshot=v_snap)
         if idle_dec.detected:
             deliver_decision(idle_dec, session.last_run_result, session.last_explanation)
 
@@ -874,7 +1051,6 @@ def workspace_page(sid: str | None = None, demo: int = 0) -> None:
         if candidate is not None and not candidate.demo_mode and candidate.stage != "debrief":
             session = candidate
 
-    # Default directly to the clean single-screen workspace (no friction, instant testing)
     if session is None:
         ws_sid = app.storage.user.get("workspace_sid")
         session = MANAGER.get(ws_sid)

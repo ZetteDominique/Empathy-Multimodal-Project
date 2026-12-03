@@ -120,6 +120,20 @@ def build_tables(records: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame, pd.Da
             mutes = [e for e in tevs if e.get("event") == "assistant_muted"]
             intervs = [e for e in tevs if e.get("event") == "intervention_shown"]
             struggles = [e for e in tevs if e.get("event") == "struggle_detected"]
+            recoveries = [e for e in tevs if e.get("event") == "post_intervention_recovery"]
+
+            # Post-intervention 10-second multimodal reactions (gaze aversion & AU4 brow furrow)
+            post_gaze_away: list[int] = []
+            post_brow: list[float] = []
+            for iv in intervs:
+                iv_t = iv.get("t_session_ms") or 0
+                for e in tevs:
+                    et = e.get("t_session_ms") or 0
+                    if iv_t < et <= iv_t + 10_000:
+                        if e.get("looking_at_screen") is not None:
+                            post_gaze_away.append(0 if e["looking_at_screen"] else 1)
+                        if e.get("brow_down_score") is not None:
+                            post_brow.append(float(e["brow_down_score"]))
 
             # Track per-intervention rows
             dismiss_by_id = {d.get("message_id"): d for d in dismisses if d.get("message_id")}
@@ -147,6 +161,7 @@ def build_tables(records: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame, pd.Da
                 })
 
             latencies = [d["dismiss_latency_ms"] for d in dismisses if d.get("dismiss_latency_ms") is not None]
+            rec_lats = [r["recovery_latency_ms"] for r in recoveries if r.get("recovery_latency_ms") is not None]
             trial_rows.append({
                 "participant_id": pid,
                 "session_id": sid,
@@ -172,6 +187,9 @@ def build_tables(records: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame, pd.Da
                 "n_mutes": len(mutes),
                 "n_dismisses": len(dismisses),
                 "mean_dismiss_latency_ms": float(np.mean(latencies)) if latencies else None,
+                "mean_recovery_latency_ms": float(np.mean(rec_lats)) if rec_lats else None,
+                "post_interv_gaze_away_rate": round(float(np.mean(post_gaze_away)), 3) if post_gaze_away else None,
+                "mean_post_interv_brow_down": round(float(np.mean(post_brow)), 3) if post_brow else None,
                 "task_frustration": (frust_ev.get("responses") or {}).get("task_frustration") if frust_ev else None,
             })
 

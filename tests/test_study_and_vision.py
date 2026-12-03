@@ -5,6 +5,7 @@ from pathlib import Path
 
 from analysis.analyze import analyze, generate_synthetic_dataset
 from modalities.audio_tracker import AudioTracker
+from modalities.tts_engine import FEMALE_VOICES, cache_path_for
 from modalities.vision_tracker import VisionTracker, compute_head_pose_ratios, is_looking_at_screen
 from study.session import (
     AssignmentCounter,
@@ -83,8 +84,21 @@ def test_vision_and_audio_trackers_unknown_when_stopped() -> None:
 
     at = AudioTracker()
     asnap = at.get_snapshot()
-    assert asnap.mic_ok is False and asnap.is_speaking is None and asnap.rms_level is None
+    assert asnap.mic_ok is False and asnap.is_speaking is None and asnap.rms_level == 0.0
     assert asnap.status_label == "Mic Offline"
+
+    # Adaptive noise floor + vocal sigh/burst detection (pure chunk simulation)
+    at._process_chunk(0.004, 0.05, now=1.0)
+    at._process_chunk(0.004, 0.05, now=1.2)
+    # Sharp high-RMS outburst lasting >= 0.35s triggers a vocal burst
+    at._process_chunk(0.08, 0.16, now=2.0)
+    at._process_chunk(0.09, 0.17, now=2.2)
+    snap_burst = at._process_chunk(0.08, 0.16, now=2.5)
+    assert snap_burst.vocal_burst_count == 1 and snap_burst.vocal_frustration_burst is True
+
+    # Female neural TTS voices configured & deterministic cache path
+    assert "en-US-AvaNeural" in FEMALE_VOICES and "en-PH-RosaNeural" in FEMALE_VOICES
+    assert cache_path_for("hello", "en-US-AvaNeural").suffix == ".mp3"
 
     @dataclass
     class Pt:

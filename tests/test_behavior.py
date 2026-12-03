@@ -10,6 +10,13 @@ class FakeVision:
     camera_ok: bool = True
     looking_at_screen: bool | None = True
     away_streak_sec: float = 0.0
+    facial_frustrated: bool = False
+
+
+@dataclass
+class FakeAudio:
+    mic_ok: bool = True
+    vocal_burst_count: int = 0
 
 
 def test_jadud_error_quotient_exact_weights() -> None:
@@ -136,3 +143,22 @@ def test_relax_adaptation_after_productive_edits() -> None:
     for t in (15.0, 22.0, 32.0):
         bm.record_edit(now=t, chars_inserted=5, chars_deleted=0)
     assert bm.should_relax_adaptation(32.0) is True
+
+
+def test_multimodal_facial_and_vocal_frustration_triggers() -> None:
+    bm = BehaviorMonitor({"facial_cooldown_sec": 18.0, "vocal_cooldown_sec": 18.0, "scheduler": {"cooldown_sec": 3.0}})
+    bm.reset_task(now=0.0, focus_line=6)
+
+    # Sustained facial frustration (AU4) fires facial_frustration
+    df = bm.check_multimodal_frustration(now=10.0, vision_snapshot=FakeVision(facial_frustrated=True))
+    assert df.detected and df.should_intervene and df.trigger == "facial_frustration"
+
+    # Second facial check within 18s facial cooldown does not re-fire
+    assert not bm.check_multimodal_frustration(now=15.0, vision_snapshot=FakeVision(facial_frustrated=True)).detected
+
+    # Vocal burst fires vocal_frustration once global cooldown (3s) has elapsed
+    dv = bm.check_multimodal_frustration(now=16.0, audio_snapshot=FakeAudio(vocal_burst_count=1))
+    assert dv.detected and dv.should_intervene and dv.trigger == "vocal_frustration"
+
+    # Same vocal_burst_count does not re-fire
+    assert not bm.check_multimodal_frustration(now=40.0, audio_snapshot=FakeAudio(vocal_burst_count=1)).detected

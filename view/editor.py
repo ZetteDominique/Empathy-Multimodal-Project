@@ -9,7 +9,7 @@ STATIC_DIR = PROJECT_ROOT / "static"
 
 _assets_registered = False
 
-MONACO_HEAD_HTML = """
+MONACO_HEAD_HTML = r"""
 <style>
   .empathy-monaco-host {
     width: 100%;
@@ -41,6 +41,14 @@ MONACO_HEAD_HTML = """
   }
   .empathy-dim-line {
     opacity: 0.28 !important;
+  }
+  @keyframes empathyPulse {
+    0% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.55); }
+    70% { box-shadow: 0 0 0 9px rgba(59, 130, 246, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
+  }
+  .empathy-speaking {
+    animation: empathyPulse 1.15s infinite;
   }
 </style>
 <script>
@@ -197,7 +205,7 @@ MONACO_HEAD_HTML = """
     return state ? state.editor.getValue() : null;
   }
 
-  function applyAdaptation(containerId, level, targetLine) {
+  function applyAdaptation(containerId, level, targetLine, markerText) {
     const state = instances[containerId];
     if (!state || !window.monaco) return;
     const editor = state.editor;
@@ -207,6 +215,7 @@ MONACO_HEAD_HTML = """
 
     const lineCount = model.getLineCount();
     const newDecs = [];
+    const markers = [];
 
     if (level >= 1 && targetLine && targetLine >= 1) {
       const clamped = Math.min(Math.max(1, targetLine), lineCount);
@@ -220,6 +229,22 @@ MONACO_HEAD_HTML = """
         },
       });
       editor.revealLineInCenterIfOutsideViewport(clamped);
+
+      // Severity >= 2: inline error squiggle & hover tooltip on the broken line (reduces split-attention load)
+      if (level >= 2 && markerText) {
+        const lineText = model.getLineContent(clamped) || '';
+        const firstNonWs = lineText.search(/\S/);
+        const startCol = firstNonWs >= 0 ? firstNonWs + 1 : 1;
+        const endCol = Math.max(startCol + 1, lineText.length + 1);
+        markers.push({
+          severity: window.monaco.MarkerSeverity.Error,
+          startLineNumber: clamped,
+          startColumn: startCol,
+          endLineNumber: clamped,
+          endColumn: endCol,
+          message: markerText,
+        });
+      }
 
       if (level >= 3) {
         const bandStart = Math.max(1, clamped - 3);
@@ -242,6 +267,7 @@ MONACO_HEAD_HTML = """
     }
 
     state.decorations = editor.deltaDecorations(state.decorations, newDecs);
+    window.monaco.editor.setModelMarkers(model, 'empathy', markers);
     if (level >= 3) {
       editor.updateOptions({ fontSize: 15, lineHeight: 25 });
       if (host) host.classList.add('focus-active');
@@ -263,29 +289,80 @@ MONACO_HEAD_HTML = """
 
   window.EmpathyMonaco = { create, setValue, getValue, applyAdaptation, dispose };
 
-  window.EmpathyTTS = {
-    speak(text) {
+  window.EmpathyTTS = (() => {
+    let activeAudio = null;
+    let activeAvatarId = null;
+
+    function setPulse(avatarId, on) {
+      if (!avatarId) return;
+      const el = document.getElementById(avatarId);
+      if (!el) return;
+      if (on) el.classList.add('empathy-speaking');
+      else el.classList.remove('empathy-speaking');
+    }
+
+    function stop() {
+      if (activeAudio) {
+        try { activeAudio.pause(); activeAudio.currentTime = 0; } catch (_) {}
+        activeAudio = null;
+      }
+      if ('speechSynthesis' in window) {
+        try { window.speechSynthesis.cancel(); } catch (_) {}
+      }
+      if (activeAvatarId) {
+        setPulse(activeAvatarId, false);
+        activeAvatarId = null;
+      }
+    }
+
+    function speakFallbackFemale(text, avatarId) {
       if (!text || !('speechSynthesis' in window)) return;
       try {
         window.speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(text);
         u.rate = 1.0;
-        u.pitch = 1.02;
+        u.pitch = 1.08;
         const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
-        const preferred = voices.find(v => /en/i.test(v.lang) && /(Aria|Jenny|Natural|Google US English|Zira|Samantha)/i.test(v.name))
-          || voices.find(v => /^en(-|_)/i.test(v.lang));
+        const femaleRe = /(Ava|Aria|Jenny|Rosa|Michelle|Ana|Zira|Samantha|Victoria|Karen|Tessa|Fiona|Female|Google US English)/i;
+        const maleRe = /(David|Mark|George|Daniel|Alex|Guy|Ryan|Andrew|Brian|Male)/i;
+        const preferred = voices.find(v => /en/i.test(v.lang) && femaleRe.test(v.name) && !maleRe.test(v.name))
+          || voices.find(v => /en/i.test(v.lang) && !maleRe.test(v.name));
         if (preferred) u.voice = preferred;
+        activeAvatarId = avatarId || null;
+        u.onstart = () => setPulse(avatarId, true);
+        u.onend = () => setPulse(avatarId, false);
+        u.onerror = () => setPulse(avatarId, false);
         window.speechSynthesis.speak(u);
       } catch (e) {
-        console.warn('TTS unavailable:', e);
+        console.warn('Fallback TTS unavailable:', e);
       }
-    },
-    stop() {
-      if ('speechSynthesis' in window) {
-        try { window.speechSynthesis.cancel(); } catch (_) {}
+    }
+
+    function playUrl(url, fallbackText, avatarId) {
+      stop();
+      if (!url) {
+        speakFallbackFemale(fallbackText, avatarId);
+        return;
       }
-    },
-  };
+      const audio = new Audio(url);
+      activeAudio = audio;
+      activeAvatarId = avatarId || null;
+      audio.onplay = () => setPulse(avatarId, true);
+      audio.onended = () => { setPulse(avatarId, false); activeAudio = null; };
+      audio.onerror = () => {
+        setPulse(avatarId, false);
+        activeAudio = null;
+        speakFallbackFemale(fallbackText, avatarId);
+      };
+      audio.play().catch(() => {
+        setPulse(avatarId, false);
+        activeAudio = null;
+        speakFallbackFemale(fallbackText, avatarId);
+      });
+    }
+
+    return { playUrl, speak: speakFallbackFemale, stop };
+  })();
 })();
 </script>
 """
@@ -393,10 +470,10 @@ class MonacoEditor:
             f"{json.dumps(self.container_id)}, {json.dumps(code)});"
         )
 
-    def apply_adaptation(self, level: int, target_line: int | None) -> None:
+    def apply_adaptation(self, level: int, target_line: int | None, marker_text: str | None = None) -> None:
         ui.run_javascript(
             f"window.EmpathyMonaco && window.EmpathyMonaco.applyAdaptation("
-            f"{json.dumps(self.container_id)}, {int(level)}, {json.dumps(target_line)});"
+            f"{json.dumps(self.container_id)}, {int(level)}, {json.dumps(target_line)}, {json.dumps(marker_text)});"
         )
 
     def dispose(self) -> None:

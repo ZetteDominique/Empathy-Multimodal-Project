@@ -21,6 +21,10 @@ DEFAULT_BEHAVIOR_CONFIG = {
     "idle_start_grace_sec": 40.0,
     "idle_post_run_grace_sec": 15.0,
     "gaze_away_trigger_sec": 5.0,
+    "enable_facial_trigger": True,
+    "facial_cooldown_sec": 18.0,
+    "enable_vocal_trigger": True,
+    "vocal_cooldown_sec": 18.0,
     "scheduler": {
         "cooldown_sec": 3.0,
         "max_interventions_per_task": 99,
@@ -131,6 +135,9 @@ class BehaviorMonitor:
         self.interventions_shown: int = 0
         self.last_intervention_at: float = -1e9
         self.active_severity: int = 0
+        self._last_facial_at: float = -1e9
+        self._last_vocal_at: float = -1e9
+        self._seen_vocal_bursts: int = 0
 
     def set_muted(self, muted: bool) -> None:
         self.muted = muted
@@ -346,6 +353,38 @@ class BehaviorMonitor:
         self.idle_announced = True
         severity = 2 if (self.fail_streak >= 1 or self.rolling_eq >= float(self.cfg["eq_high_threshold"])) else 1
         return self._schedule("idle", severity, self.last_target_line, now, vision_snapshot=vision_snapshot)
+
+    def check_multimodal_frustration(
+        self, now: float, vision_snapshot=None, audio_snapshot=None
+    ) -> StruggleDecision:
+        """Detect sustained facial frustration (AU4 browDown) or vocal sigh/outburst bursts."""
+        # 1. Facial frustration (sustained brow furrowing while looking at screen)
+        if (
+            self.cfg.get("enable_facial_trigger", True)
+            and vision_snapshot is not None
+            and getattr(vision_snapshot, "camera_ok", False)
+            and getattr(vision_snapshot, "facial_frustrated", False)
+            and (now - self._last_facial_at) >= float(self.cfg.get("facial_cooldown_sec", 18.0))
+        ):
+            self._last_facial_at = now
+            severity = 2 if (self.fail_streak >= 1 or self.rolling_eq >= float(self.cfg["eq_high_threshold"])) else 1
+            return self._schedule("facial_frustration", severity, self.last_target_line, now, vision_snapshot=vision_snapshot)
+
+        # 2. Vocal frustration (adaptive-noise sigh / stress burst)
+        if (
+            self.cfg.get("enable_vocal_trigger", True)
+            and audio_snapshot is not None
+            and getattr(audio_snapshot, "mic_ok", False)
+        ):
+            bursts = int(getattr(audio_snapshot, "vocal_burst_count", 0) or 0)
+            if bursts > self._seen_vocal_bursts:
+                self._seen_vocal_bursts = bursts
+                if (now - self._last_vocal_at) >= float(self.cfg.get("vocal_cooldown_sec", 18.0)):
+                    self._last_vocal_at = now
+                    severity = 2 if (self.fail_streak >= 1 or self.rolling_eq >= float(self.cfg["eq_high_threshold"])) else 1
+                    return self._schedule("vocal_frustration", severity, self.last_target_line, now, vision_snapshot=vision_snapshot)
+
+        return StruggleDecision(detected=False, signals=self._signals(now, vision_snapshot))
 
     def should_relax_adaptation(self, now: float) -> bool:
         """True once the participant has been editing smoothly after a previous failure."""

@@ -4,6 +4,7 @@ data/raw/
 data/processed/
 data/synthetic_test/
 data/assignments.json
+static/tts_cache/
 __pycache__/
 *.py[cod]
 *$py.class
