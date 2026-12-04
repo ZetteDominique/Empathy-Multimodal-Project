@@ -1,7 +1,7 @@
-"""Privacy-safe RMS/ZCR microphone tracker with adaptive noise floor & vocal frustration burst cues.
+"""Privacy-safe RMS/ZCR microphone tracker with adaptive noise floor & sigh/exclamation detection.
 
-Never records, saves, or buffers audio clips (RA 10173 compliant) — computes scalar RMS
-amplitude and zero-crossing rate in RAM over short chunks.
+Never records, saves, or buffers audio clips (RA 10173 compliant) — computes scalar RMS,
+peak amplitude, and zero-crossing rate in RAM over short 120ms chunks.
 """
 from dataclasses import asdict, dataclass
 import threading
@@ -23,11 +23,13 @@ class AudioSnapshot:
     mic_ok: bool = False
     speaking: bool = False
     rms_level: float = 0.0
-    noise_floor_rms: float = 0.005
+    peak_level: float = 0.0
+    noise_floor_rms: float = 0.002
     zcr: float = 0.0
     speech_sec: float = 0.0
     silence_sec: float = 0.0
     vocal_frustration_burst: bool = False
+    last_burst_kind: str = ""          # 'sigh', 'exclamation', or ''
     vocal_burst_count: int = 0
     updated_at: float = 0.0
     error: str = ""
@@ -49,43 +51,53 @@ class AudioSnapshot:
         if not self.mic_ok:
             return "Mic Offline"
         if self.vocal_frustration_burst:
-            return "Vocal Burst (Sigh/Stress)"
+            tag = self.last_burst_kind.title() if self.last_burst_kind else "Stress"
+            return f"Vocal Burst ({tag})"
         return "Speaking" if self.speaking else "Quiet"
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
-def compute_chunk_features(samples) -> tuple[float, float]:
-    """Return (rms, zero_crossing_rate) for a 1D float32 audio chunk."""
+def compute_chunk_features(samples) -> tuple[float, float, float]:
+    """Return (rms, peak, zero_crossing_rate) for a 1D float32 audio chunk."""
     if np is None or len(samples) < 2:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
     rms = float(np.sqrt(np.mean(np.square(arr))))
+    peak = float(np.max(np.abs(arr)))
     signs = np.signbit(arr)
     zcr = float(np.mean(signs[:-1] != signs[1:]))
-    return round(rms, 5), round(zcr, 4)
+    return round(rms, 5), round(peak, 5), round(zcr, 4)
 
 
 class AudioTracker:
-    """Opt-in background RMS/VAD & adaptive-baseline vocal-burst sampler (zero audio recording)."""
+    """Opt-in background RMS/ZCR & adaptive-baseline sigh/exclamation sampler (zero recording)."""
 
     def __init__(
         self,
         device: int | str | None = None,
         sample_rate: int = 16000,
-        block_duration_sec: float = 0.20,
-        speech_rms_threshold: float = 0.02,
-        burst_ratio: float = 3.2,
-        burst_min_sec: float = 0.35,
-        burst_max_sec: float = 3.0,
+        block_duration_sec: float = 0.12,
+        speech_rms_threshold: float = 0.005,
+        burst_ratio: float = 3.5,
+        exclamation_rms_min: float = 0.009,
+        sigh_rms_min: float = 0.004,
+        sigh_zcr_min: float = 0.07,
+        exclamation_min_sec: float = 0.16,
+        sigh_min_sec: float = 0.24,
+        burst_max_sec: float = 3.5,
     ) -> None:
         self.device = device
         self.sample_rate = sample_rate
         self.block_duration_sec = block_duration_sec
         self.speech_rms_threshold = speech_rms_threshold
         self.burst_ratio = burst_ratio
-        self.burst_min_sec = burst_min_sec
+        self.exclamation_rms_min = exclamation_rms_min
+        self.sigh_rms_min = sigh_rms_min
+        self.sigh_zcr_min = sigh_zcr_min
+        self.exclamation_min_sec = exclamation_min_sec
+        self.sigh_min_sec = sigh_min_sec
         self.burst_max_sec = burst_max_sec
 
         self._lock = threading.Lock()
@@ -97,61 +109,116 @@ class AudioTracker:
         self._silence_sec: float = 0.0
         self._last_chunk_ts: float | None = None
 
-        self._noise_floor: float = 0.005
-        self._burst_since: float | None = None
-        self._burst_counted: bool = False
+        self._noise_floor: float = 0.002
+        self._floor_initialized: bool = False
+
+        self._exclaim_since: float | None = None
+        self._exclaim_miss: int = 0
+        self._exclaim_counted: bool = False
+
+        self._sigh_since: float | None = None
+        self._sigh_miss: int = 0
+        self._sigh_counted: bool = False
+
         self._vocal_burst_count: int = 0
         self._last_burst_ts: float = -1e9
+        self._last_burst_kind: str = ""
 
     @property
     def running(self) -> bool:
         return self._running
 
-    def _process_chunk(self, rms: float, zcr: float, now: float) -> AudioSnapshot:
+    def _process_chunk(
+        self, rms: float, zcr: float, now: float, peak: float | None = None
+    ) -> AudioSnapshot:
         """Pure state update from one audio chunk (unit-testable without mic hardware)."""
+        if peak is None:
+            peak = rms * 2.2
+        crest = (peak / rms) if rms > 1e-6 else 0.0
+
         with self._lock:
             dt = max(0.0, min(1.0, now - (self._last_chunk_ts or now)))
             self._last_chunk_ts = now
 
-            # Slowly adapt room noise floor during quiet chunks so steady aircon hum is ignored
-            if rms < max(self.speech_rms_threshold, self._noise_floor * 2.0):
-                self._noise_floor = round(0.95 * self._noise_floor + 0.05 * max(0.001, rms), 5)
+            # Fast initial noise-floor lock, then smooth adaptation during quiet room chunks
+            if not self._floor_initialized:
+                self._noise_floor = round(max(0.0008, min(0.02, rms if rms > 0 else 0.002)), 5)
+                self._floor_initialized = True
+            elif rms < max(self.sigh_rms_min, self._noise_floor * 2.0):
+                self._noise_floor = round(
+                    max(0.0008, min(0.05, 0.92 * self._noise_floor + 0.08 * max(0.0005, rms))),
+                    5,
+                )
 
-            eff_speech_th = max(self.speech_rms_threshold, self._noise_floor * 2.2)
+            eff_speech_th = max(self.speech_rms_threshold, self._noise_floor * 2.4)
             speaking = rms >= eff_speech_th
             if speaking:
                 self._speech_sec = round(self._speech_sec + dt, 2)
             else:
                 self._silence_sec = round(self._silence_sec + dt, 2)
 
-            # Vocal frustration heuristic: sharp outburst (RMS >> floor) OR broadband heavy sigh (high ZCR)
-            burst_th = max(self.speech_rms_threshold * 1.4, self._noise_floor * self.burst_ratio)
-            sigh_like = (rms >= max(self.speech_rms_threshold * 0.9, self._noise_floor * 2.4)) and (zcr >= 0.14)
-            is_elevated = (rms >= burst_th) or sigh_like
+            # Reject razor-sharp impulsive pops/coughs/desk taps on a single chunk (very high crest factor)
+            is_sharp_impulse = crest >= 6.8
 
-            if is_elevated:
-                if self._burst_since is None:
-                    self._burst_since = now
-                    self._burst_counted = False
-                dur = now - self._burst_since
-                if not self._burst_counted and self.burst_min_sec <= dur <= self.burst_max_sec:
-                    self._burst_counted = True
+            # Cue 1: Frustrated exclamation ("WHAATT!", "ugh!", groan) — loud relative to room floor, any ZCR
+            exclaim_th = max(self.exclamation_rms_min, self._noise_floor * self.burst_ratio)
+            is_exclaim = (rms >= exclaim_th) and not is_sharp_impulse
+
+            if is_exclaim:
+                self._exclaim_miss = 0
+                if self._exclaim_since is None:
+                    self._exclaim_since = now
+                    self._exclaim_counted = False
+                dur = now - self._exclaim_since
+                if not self._exclaim_counted and self.exclamation_min_sec <= dur <= self.burst_max_sec:
+                    self._exclaim_counted = True
                     self._vocal_burst_count += 1
                     self._last_burst_ts = now
+                    self._last_burst_kind = "exclamation"
             else:
-                self._burst_since = None
-                self._burst_counted = False
+                self._exclaim_miss += 1
+                if self._exclaim_miss > 1:  # allow 1 brief dip chunk inside a word
+                    self._exclaim_since = None
+                    self._exclaim_counted = False
+
+            # Cue 2: Breathy sigh / heavy exhalation — softer RMS above floor + breathy ZCR (>= 0.07)
+            sigh_th = max(self.sigh_rms_min, self._noise_floor * 2.2)
+            is_sigh = (rms >= sigh_th) and (zcr >= self.sigh_zcr_min) and not is_sharp_impulse
+
+            if is_sigh:
+                self._sigh_miss = 0
+                if self._sigh_since is None:
+                    self._sigh_since = now
+                    self._sigh_counted = False
+                dur = now - self._sigh_since
+                if (
+                    not self._sigh_counted
+                    and not self._exclaim_counted
+                    and self.sigh_min_sec <= dur <= self.burst_max_sec
+                    and (now - self._last_burst_ts) >= 1.5
+                ):
+                    self._sigh_counted = True
+                    self._vocal_burst_count += 1
+                    self._last_burst_ts = now
+                    self._last_burst_kind = "sigh"
+            else:
+                self._sigh_miss += 1
+                if self._sigh_miss > 1:
+                    self._sigh_since = None
+                    self._sigh_counted = False
 
             recent_burst = (now - self._last_burst_ts) <= 2.5
             self._snapshot = AudioSnapshot(
                 mic_ok=True,
                 speaking=speaking,
                 rms_level=round(rms, 4),
+                peak_level=round(peak, 4),
                 noise_floor_rms=round(self._noise_floor, 4),
                 zcr=round(zcr, 3),
                 speech_sec=self._speech_sec,
                 silence_sec=self._silence_sec,
                 vocal_frustration_burst=recent_burst,
+                last_burst_kind=self._last_burst_kind if recent_burst else "",
                 vocal_burst_count=self._vocal_burst_count,
                 updated_at=now,
                 error="",
@@ -170,11 +237,12 @@ class AudioTracker:
 
         blocksize = max(256, int(self.sample_rate * self.block_duration_sec))
         self._last_chunk_ts = time.monotonic()
+        self._floor_initialized = False
 
         def callback(indata, frames, _time_info, status) -> None:
             now = time.monotonic()
-            rms, zcr = compute_chunk_features(indata) if frames > 0 else (0.0, 0.0)
-            snap = self._process_chunk(rms, zcr, now)
+            rms, peak, zcr = compute_chunk_features(indata) if frames > 0 else (0.0, 0.0, 0.0)
+            snap = self._process_chunk(rms, zcr, now, peak=peak)
             if status:
                 with self._lock:
                     snap.error = str(status)
@@ -195,6 +263,7 @@ class AudioTracker:
                     mic_ok=True,
                     speaking=False,
                     rms_level=0.0,
+                    peak_level=0.0,
                     noise_floor_rms=round(self._noise_floor, 4),
                     speech_sec=self._speech_sec,
                     silence_sec=self._silence_sec,
@@ -226,14 +295,21 @@ class AudioTracker:
             self._speech_sec = 0.0
             self._silence_sec = 0.0
             self._last_chunk_ts = time.monotonic()
-            self._burst_since = None
-            self._burst_counted = False
+            self._floor_initialized = False
+            self._exclaim_since = None
+            self._exclaim_miss = 0
+            self._exclaim_counted = False
+            self._sigh_since = None
+            self._sigh_miss = 0
+            self._sigh_counted = False
             self._vocal_burst_count = 0
             self._last_burst_ts = -1e9
+            self._last_burst_kind = ""
             if self._snapshot.mic_ok:
                 self._snapshot.speech_sec = 0.0
                 self._snapshot.silence_sec = 0.0
                 self._snapshot.vocal_frustration_burst = False
+                self._snapshot.last_burst_kind = ""
                 self._snapshot.vocal_burst_count = 0
 
     def get_snapshot(self) -> AudioSnapshot:
@@ -245,11 +321,13 @@ class AudioTracker:
                 mic_ok=s.mic_ok,
                 speaking=s.speaking,
                 rms_level=s.rms_level,
+                peak_level=s.peak_level,
                 noise_floor_rms=s.noise_floor_rms,
                 zcr=s.zcr,
                 speech_sec=s.speech_sec,
                 silence_sec=s.silence_sec,
                 vocal_frustration_burst=s.vocal_frustration_burst,
+                last_burst_kind=s.last_burst_kind,
                 vocal_burst_count=s.vocal_burst_count,
                 updated_at=s.updated_at,
                 error=s.error,

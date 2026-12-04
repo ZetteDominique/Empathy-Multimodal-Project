@@ -87,14 +87,29 @@ def test_vision_and_audio_trackers_unknown_when_stopped() -> None:
     assert asnap.mic_ok is False and asnap.is_speaking is None and asnap.rms_level == 0.0
     assert asnap.status_label == "Mic Offline"
 
-    # Adaptive noise floor + vocal sigh/burst detection (pure chunk simulation)
-    at._process_chunk(0.004, 0.05, now=1.0)
-    at._process_chunk(0.004, 0.05, now=1.2)
-    # Sharp high-RMS outburst lasting >= 0.35s triggers a vocal burst
-    at._process_chunk(0.08, 0.16, now=2.0)
-    at._process_chunk(0.09, 0.17, now=2.2)
-    snap_burst = at._process_chunk(0.08, 0.16, now=2.5)
-    assert snap_burst.vocal_burst_count == 1 and snap_burst.vocal_frustration_burst is True
+    # Adaptive noise floor + realistic laptop-mic sigh & "WHAATT" exclamation detection
+    at._process_chunk(0.0014, 0.04, now=1.0)
+    at._process_chunk(0.0014, 0.04, now=1.12)
+    # 1. Soft breathy sigh (~0.006 RMS, ZCR ~0.10, lasting ~0.36s)
+    at._process_chunk(0.006, 0.10, now=2.0)
+    at._process_chunk(0.007, 0.11, now=2.12)
+    snap_sigh = at._process_chunk(0.006, 0.10, now=2.28)
+    assert snap_sigh.vocal_burst_count == 1 and snap_sigh.last_burst_kind == "sigh"
+
+    # Quiet gap
+    at._process_chunk(0.0014, 0.04, now=3.0)
+    at._process_chunk(0.0014, 0.04, now=3.12)
+
+    # 2. Loud voiced "WHAATT!" (~0.015 RMS, low vowel ZCR ~0.05, lasting ~0.24s)
+    at._process_chunk(0.015, 0.05, now=4.0)
+    snap_exclaim = at._process_chunk(0.018, 0.05, now=4.20)
+    assert snap_exclaim.vocal_burst_count == 2 and snap_exclaim.last_burst_kind == "exclamation"
+
+    # 3. Single razor-sharp desk tap / cough impulse (crest factor > 7) is rejected
+    at._process_chunk(0.0014, 0.04, now=5.0)
+    at._process_chunk(0.0014, 0.04, now=5.12)
+    snap_tap = at._process_chunk(0.02, 0.25, now=6.0, peak=0.18)
+    assert snap_tap.vocal_burst_count == 2
 
     # Female neural TTS voices configured & deterministic cache path
     assert "en-US-AvaNeural" in FEMALE_VOICES and "en-PH-RosaNeural" in FEMALE_VOICES
