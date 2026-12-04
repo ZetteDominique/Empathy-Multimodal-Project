@@ -156,6 +156,15 @@ def test_analysis_pipeline_end_to_end(tmp_path: Path) -> None:
         assert p.exists() and p.stat().st_size > 1000
     assert len(res["blocks"]) == 18 * 3
     assert len(res["trials"]) == 18 * 6
+    for col in (
+        "time_to_first_compile_pass_sec", "n_compile_errors", "n_logic_mismatches",
+        "max_fail_streak", "max_clue_level_reached", "voice_turned_off",
+        "n_voice_replays", "n_vocal_sighs", "n_vocal_exclamations",
+        "mean_brow_delta", "post_interv_gaze_away_rate",
+    ):
+        assert col in res["trials"].columns, f"Missing trial column {col}"
+    for col in ("clue_level", "next_run_passed", "pre_brow_down", "post_brow_down", "brow_delta"):
+        assert col in res["interventions"].columns, f"Missing intervention column {col}"
 
 
 def test_wide_google_forms_csv_auto_unpivot(tmp_path: Path) -> None:

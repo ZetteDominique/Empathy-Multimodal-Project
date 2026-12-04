@@ -307,9 +307,15 @@ def _render_debrief(session: SessionState) -> None:
 
 def _render_workspace(session: SessionState, refresh, timers: list) -> None:
     _sync_hardware(session)
+    was_started = session.task_logged_start
     session.start_current_task(force=False)
+    if not was_started:
+        # Reset per-task sensor accumulators on fresh task entry so gaze/speech metrics are per-task
+        if session.use_vision:
+            VISION_TRACKER.reset(reset_calibration=False)
+        if session.use_audio:
+            AUDIO_TRACKER.reset()
     if session.use_audio:
-        # Ignore any leftover vocal bursts from previous tasks so fresh tasks start clean
         session.behavior._seen_vocal_bursts = int(AUDIO_TRACKER.get_snapshot().vocal_burst_count or 0)
     task = session.current_task()
     if task is None:
@@ -334,6 +340,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         "last_trigger_name": "none",
         "awaiting_recovery": False,
         "tts_mute_mic_until": 0.0,
+        "last_sensor_sample_at": 0.0,
     }
 
     def speak_and_guard_mic(text: str) -> None:
@@ -498,14 +505,25 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                         if is_latest:
                             with ui.row().classes("items-center gap-1"):
                                 if cond in ("control", "verbal") and session.tts_enabled:
+                                    def replay_msg(m=msg) -> None:
+                                        session.task_voice_replays += 1
+                                        session.log(
+                                            "voice_replayed",
+                                            vision_snap=_vision_snap_for(session),
+                                            audio_snap=_audio_snap_for(session),
+                                            message_id=m.get("id"),
+                                        )
+                                        speak_and_guard_mic(m["text"])
+
                                     ui.button(
                                         icon="volume_up",
-                                        on_click=lambda t=msg["text"]: speak_and_guard_mic(t),
+                                        on_click=replay_msg,
                                     ).props("flat dense round size=xs color=primary").tooltip("Replay voice")
 
                                 def dismiss(m=msg) -> None:
                                     _tts_stop()
                                     m["dismissed"] = True
+                                    session.task_dismisses += 1
                                     lat_ms = (
                                         int((time.monotonic() - m["shown_mono"]) * 1000)
                                         if m.get("shown_mono")
@@ -574,6 +592,17 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         outcome = compute_adaptation(
             session, decision, run_result, explanation, task_hint=task.hint, task_deep_hint=task.deep_hint
         )
+        clue_level_map = {
+            "guaranteed_first_error": 1,
+            "fail_streak": 2,
+            "same_error_stuck": 2,
+            "heavy_fail_streak": 3,
+            "deep_stuck_clues": 4,
+            "vocal_exclamation": 2,
+        }
+        clue_level = clue_level_map.get(decision.trigger, 0)
+        session.task_max_clue_level = max(session.task_max_clue_level, clue_level)
+        session.task_trigger_counts[decision.trigger] = session.task_trigger_counts.get(decision.trigger, 0) + 1
         now = time.monotonic()
         session.last_intervention_mono = now
         refs["awaiting_recovery"] = True
@@ -597,6 +626,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 audio_snap=a_snap,
                 trigger=outcome.trigger,
                 severity=outcome.severity,
+                clue_level=clue_level,
                 target_line=outcome.target_line,
                 message_id=outcome.message_id,
                 message_text=outcome.message_text,
@@ -623,6 +653,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 audio_snap=a_snap,
                 trigger=outcome.trigger,
                 severity=outcome.severity,
+                clue_level=clue_level,
                 target_line=outcome.target_line,
                 message_id=None,
                 spoke_tts=False,
@@ -659,6 +690,16 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
 
         now = time.monotonic()
         session.task_runs += 1
+        if result["compiled"] and session.task_first_compile_pass_sec is None:
+            session.task_first_compile_pass_sec = round(max(0.0, now - session.task_started_mono), 2)
+        if result["outcome"] == "compile_error":
+            session.task_compile_errors += 1
+        elif result["outcome"] == "mismatch":
+            session.task_logic_mismatches += 1
+        elif result["outcome"] == "runtime_error":
+            session.task_runtime_errors += 1
+        elif result["outcome"] == "timeout":
+            session.task_timeouts += 1
         session.last_run_result = result
         explanation = explain_result(result, code, task.focus_line)
         session.last_explanation = explanation
@@ -672,6 +713,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             error_type=error_type,
             target_line=target_line,
         )
+        session.task_max_fail_streak = max(session.task_max_fail_streak, session.behavior.fail_streak)
         session.log(
             "run",
             vision_snap=_vision_snap_for(session),
@@ -839,6 +881,8 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     maybe_log_recovery("edit")
                     ins, dels = int(data.get("inserted", 0)), int(data.get("deleted", 0))
                     line = data.get("cursor_line")
+                    session.task_chars_inserted += max(0, ins)
+                    session.task_chars_deleted += max(0, dels)
                     session.current_code = data.get("code", session.current_code)
                     session.log(
                         "edit",
@@ -853,6 +897,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     now = time.monotonic()
                     maybe_log_recovery("undo")
                     line = data.get("cursor_line")
+                    session.task_undos += 1
                     session.current_code = data.get("code", session.current_code)
                     dec = session.behavior.record_undo(now, cursor_line=line)
                     session.log(
@@ -865,6 +910,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     refresh_struggle_meter()
 
                 def on_redo(data: dict) -> None:
+                    session.task_redos += 1
                     session.current_code = data.get("code", session.current_code)
                     session.log("redo", vision_snap=_vision_snap_for(session), audio_snap=_audio_snap_for(session), cursor_line=data.get("cursor_line"))
 
@@ -910,6 +956,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
 
                         def reset_starter() -> None:
                             _tts_stop()
+                            session.task_code_resets += 1
                             session.current_code = task.starter_code
                             editor.set_code(task.starter_code)
                             clear_implicit_ui()
@@ -1049,8 +1096,22 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                 if cond in ("control", "verbal"):
                                     def toggle_tts(e) -> None:
                                         session.tts_enabled = bool(e.value)
+                                        session.task_voice_toggles += 1
                                         if not session.tts_enabled:
                                             _tts_stop()
+                                        lat_ms = (
+                                            int((time.monotonic() - session.last_intervention_mono) * 1000)
+                                            if session.last_intervention_mono is not None
+                                            else None
+                                        )
+                                        session.log(
+                                            "voice_toggled",
+                                            vision_snap=_vision_snap_for(session),
+                                            audio_snap=_audio_snap_for(session),
+                                            tts_enabled=session.tts_enabled,
+                                            ms_since_last_intervention=lat_ms,
+                                            last_intervention_id=session.last_intervention_id,
+                                        )
                                     ui.switch("Voice", value=session.tts_enabled, on_change=toggle_tts).props("dense size=xs")
 
                             # Female neural voice picker (Direct/Demo mode only — hidden from study participants)
@@ -1163,6 +1224,11 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         now = time.monotonic()
         v_snap = _vision_snap_for(session)
         a_snap = _audio_snap_for(session)
+
+        # Periodic 2.0s multimodal sensor heartbeat for continuous pre/post-intervention time-series analysis
+        if (session.use_vision or session.use_audio) and (now - refs["last_sensor_sample_at"]) >= 2.0:
+            refs["last_sensor_sample_at"] = now
+            session.log("sensor_sample", vision_snap=v_snap, audio_snap=a_snap)
 
         # Ignore mic bursts caused by Debbie's own TTS coming out of laptop speakers
         a_for_trigger = a_snap
@@ -1400,15 +1466,20 @@ def admin_page() -> None:
                     f"Counterbalanced assignments — Novice: {counts.get('novice', 0)} · Intermediate: {counts.get('intermediate', 0)}"
                 ).classes("text-xs font-mono text-slate-700")
 
-                def download_csv(which: str) -> None:
+                def download_export(which: str) -> None:
                     recs = load_jsonl_files(RAW_DIR, include_demo=False)
-                    trials_df, _blocks_df, interv_df = build_tables(recs)
-                    df = trials_df if which == "trials" else interv_df
+                    trials_df, blocks_df, interv_df = build_tables(recs)
+                    if which == "report":
+                        from analysis.analyze import run_statistics
+                        report_txt = run_statistics(trials_df, blocks_df)
+                        ui.download(report_txt.encode("utf-8"), "empathy_summary_report.txt")
+                        return
+                    df_map = {"trials": trials_df, "blocks": blocks_df, "interventions": interv_df}
+                    df = df_map[which]
                     if df.empty:
                         ui.notify("No study session telemetry recorded yet (create a participant session first).", type="warning")
                         return
-                    csv_bytes = df.to_csv(index=False).encode("utf-8")
-                    ui.download(csv_bytes, f"empathy_{which}.csv")
+                    ui.download(df.to_csv(index=False).encode("utf-8"), f"empathy_{which}.csv")
 
                 def confirm_clear_all() -> None:
                     RAW_DIR.mkdir(parents=True, exist_ok=True)
@@ -1443,8 +1514,10 @@ def admin_page() -> None:
 
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     with ui.row().classes("gap-2 flex-wrap"):
-                        ui.button("Download trials.csv", on_click=lambda: download_csv("trials"), color="primary").props("outline size=sm icon=download")
-                        ui.button("Download interventions.csv", on_click=lambda: download_csv("interventions"), color="primary").props("outline size=sm icon=download")
+                        ui.button("trials.csv", on_click=lambda: download_export("trials"), color="primary").props("outline size=sm icon=download")
+                        ui.button("blocks.csv", on_click=lambda: download_export("blocks"), color="primary").props("outline size=sm icon=download")
+                        ui.button("interventions.csv", on_click=lambda: download_export("interventions"), color="primary").props("outline size=sm icon=download")
+                        ui.button("summary_report.txt", on_click=lambda: download_export("report"), color="secondary").props("outline size=sm icon=description")
                     ui.button("Clear All Results & Logs", on_click=confirm_clear_all, color="negative").props("outline size=sm icon=delete_forever")
 
                 RAW_DIR.mkdir(parents=True, exist_ok=True)

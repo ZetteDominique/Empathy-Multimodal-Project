@@ -118,28 +118,53 @@ def build_tables(records: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame, pd.Da
             )
             dismisses = [e for e in tevs if e.get("event") == "intervention_dismissed"]
             mutes = [e for e in tevs if e.get("event") == "assistant_muted"]
+            voice_toggles = [e for e in tevs if e.get("event") == "voice_toggled"]
+            voice_replays = [e for e in tevs if e.get("event") == "voice_replayed"]
             intervs = [e for e in tevs if e.get("event") == "intervention_shown"]
             struggles = [e for e in tevs if e.get("event") == "struggle_detected"]
             recoveries = [e for e in tevs if e.get("event") == "post_intervention_recovery"]
+            runs = [e for e in tevs if e.get("event") == "run"]
 
-            # Post-intervention 10-second multimodal reactions (gaze aversion & AU4 brow furrow)
+            # Pre/post-intervention multimodal reactions & per-intervention effectiveness
             post_gaze_away: list[int] = []
             post_brow: list[float] = []
+            brow_deltas: list[float] = []
+            dismiss_by_id = {d.get("message_id"): d for d in dismisses if d.get("message_id")}
+            rec_by_id = {r.get("last_intervention_id"): r for r in recoveries if r.get("last_intervention_id")}
+
             for iv in intervs:
                 iv_t = iv.get("t_session_ms") or 0
+                mid = iv.get("message_id")
+                d = dismiss_by_id.get(mid) if mid else None
+                rec_ev = rec_by_id.get(mid) if mid else None
+
+                pre_b = [
+                    float(e["brow_down_score"])
+                    for e in tevs
+                    if (iv_t - 5_000) <= (e.get("t_session_ms") or 0) <= iv_t
+                    and e.get("brow_down_score") is not None
+                ]
+                iv_post_b: list[float] = []
                 for e in tevs:
                     et = e.get("t_session_ms") or 0
                     if iv_t < et <= iv_t + 10_000:
                         if e.get("looking_at_screen") is not None:
                             post_gaze_away.append(0 if e["looking_at_screen"] else 1)
                         if e.get("brow_down_score") is not None:
-                            post_brow.append(float(e["brow_down_score"]))
+                            bval = float(e["brow_down_score"])
+                            post_brow.append(bval)
+                            iv_post_b.append(bval)
 
-            # Track per-intervention rows
-            dismiss_by_id = {d.get("message_id"): d for d in dismisses if d.get("message_id")}
-            for iv in intervs:
-                mid = iv.get("message_id")
-                d = dismiss_by_id.get(mid) if mid else None
+                pre_b_mean = round(float(np.mean(pre_b)), 3) if pre_b else None
+                post_b_mean = round(float(np.mean(iv_post_b)), 3) if iv_post_b else None
+                b_delta = round(post_b_mean - pre_b_mean, 3) if (pre_b_mean is not None and post_b_mean is not None) else None
+                if b_delta is not None:
+                    brow_deltas.append(b_delta)
+
+                # Did the very next compile/run after this intervention pass?
+                next_run = next((r for r in runs if (r.get("t_session_ms") or 0) > iv_t), None)
+                next_run_passed = (next_run.get("outcome") == "pass") if next_run is not None else None
+
                 interv_rows.append({
                     "participant_id": pid,
                     "session_id": sid,
@@ -148,20 +173,31 @@ def build_tables(records: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame, pd.Da
                     "condition": cond,
                     "task_id": tid,
                     "trial_index": tidx,
-                    "t_session_ms": iv.get("t_session_ms"),
+                    "t_session_ms": iv_t,
                     "trigger": iv.get("trigger"),
                     "severity": iv.get("severity"),
+                    "clue_level": iv.get("clue_level", 0),
                     "target_line": iv.get("target_line"),
                     "message_id": mid,
+                    "spoke_tts": iv.get("spoke_tts"),
+                    "tts_voice": iv.get("tts_voice"),
                     "adaptation_level": iv.get("adaptation_level", 0),
                     "dismissed": d is not None,
                     "dismiss_latency_ms": d.get("dismiss_latency_ms") if d else None,
+                    "recovery_latency_ms": rec_ev.get("recovery_latency_ms") if rec_ev else None,
+                    "next_run_passed": next_run_passed,
                     "looking_at_screen": iv.get("looking_at_screen"),
-                    "brow_down_score": iv.get("brow_down_score"),
+                    "pre_brow_down": pre_b_mean,
+                    "post_brow_down": post_b_mean,
+                    "brow_delta": b_delta,
                 })
 
+            all_brow = [float(e["brow_down_score"]) for e in tevs if e.get("brow_down_score") is not None]
             latencies = [d["dismiss_latency_ms"] for d in dismisses if d.get("dismiss_latency_ms") is not None]
             rec_lats = [r["recovery_latency_ms"] for r in recoveries if r.get("recovery_latency_ms") is not None]
+            voice_off = any(vt.get("tts_enabled") is False for vt in voice_toggles)
+            trig_counts = (task_end.get("trigger_counts") or {}) if task_end else {}
+
             trial_rows.append({
                 "participant_id": pid,
                 "session_id": sid,
@@ -177,19 +213,43 @@ def build_tables(records: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame, pd.Da
                 "timed_out": bool(task_end.get("timed_out")) if task_end else False,
                 "skipped": bool(task_end.get("skipped")) if task_end else False,
                 "time_on_task_sec": task_end.get("time_on_task_sec") if task_end else None,
-                "n_runs": task_end.get("n_runs", 0) if task_end else 0,
+                "time_to_first_compile_pass_sec": task_end.get("time_to_first_compile_pass_sec") if task_end else None,
+                "n_runs": task_end.get("n_runs", len(runs)) if task_end else len(runs),
+                "n_compile_errors": task_end.get("n_compile_errors", 0) if task_end else 0,
+                "n_logic_mismatches": task_end.get("n_logic_mismatches", 0) if task_end else 0,
+                "n_runtime_errors": task_end.get("n_runtime_errors", 0) if task_end else 0,
+                "n_timeouts": task_end.get("n_timeouts", 0) if task_end else 0,
+                "max_fail_streak": task_end.get("max_fail_streak", 0) if task_end else 0,
+                "max_clue_level_reached": task_end.get("max_clue_level_reached", 0) if task_end else 0,
                 "n_struggles": len(struggles),
                 "n_interventions": len(intervs),
                 "error_quotient": task_end.get("error_quotient") if task_end else None,
+                "n_undos": task_end.get("n_undos", 0) if task_end else 0,
+                "total_chars_inserted": task_end.get("total_chars_inserted", 0) if task_end else 0,
+                "total_chars_deleted": task_end.get("total_chars_deleted", 0) if task_end else 0,
+                "n_code_resets": task_end.get("n_code_resets", 0) if task_end else 0,
                 "paste_count": task_end.get("paste_count", 0) if task_end else 0,
                 "blur_count": task_end.get("blur_count", 0) if task_end else 0,
                 "muted": bool(task_end.get("muted")) if task_end else (len(mutes) > 0),
                 "n_mutes": len(mutes),
+                "voice_turned_off": voice_off,
+                "n_voice_toggles": len(voice_toggles),
+                "n_voice_replays": len(voice_replays),
                 "n_dismisses": len(dismisses),
-                "mean_dismiss_latency_ms": float(np.mean(latencies)) if latencies else None,
-                "mean_recovery_latency_ms": float(np.mean(rec_lats)) if rec_lats else None,
+                "mean_dismiss_latency_ms": round(float(np.mean(latencies)), 1) if latencies else None,
+                "mean_recovery_latency_ms": round(float(np.mean(rec_lats)), 1) if rec_lats else None,
+                "n_vocal_sighs": trig_counts.get("vocal_sigh", sum(1 for iv in intervs if iv.get("trigger") == "vocal_sigh")),
+                "n_vocal_exclamations": trig_counts.get("vocal_exclamation", sum(1 for iv in intervs if iv.get("trigger") == "vocal_exclamation")),
+                "n_facial_frustrations": trig_counts.get("facial_frustration", sum(1 for iv in intervs if iv.get("trigger") == "facial_frustration")),
+                "task_gaze_away_sec": task_end.get("gaze_away_sec") if task_end else None,
+                "task_longest_gaze_away_sec": task_end.get("longest_gaze_away_sec") if task_end else None,
+                "task_gaze_streak_count": task_end.get("gaze_away_streak_count") if task_end else None,
+                "task_mean_brow_down": round(float(np.mean(all_brow)), 3) if all_brow else None,
+                "task_max_brow_down": round(float(np.max(all_brow)), 3) if all_brow else None,
+                "task_speech_sec": task_end.get("audio_speech_sec") if task_end else None,
                 "post_interv_gaze_away_rate": round(float(np.mean(post_gaze_away)), 3) if post_gaze_away else None,
                 "mean_post_interv_brow_down": round(float(np.mean(post_brow)), 3) if post_brow else None,
+                "mean_brow_delta": round(float(np.mean(brow_deltas)), 3) if brow_deltas else None,
                 "task_frustration": (frust_ev.get("responses") or {}).get("task_frustration") if frust_ev else None,
             })
 
