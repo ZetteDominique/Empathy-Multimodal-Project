@@ -79,14 +79,15 @@ class AudioTracker:
         device: int | str | None = None,
         sample_rate: int = 16000,
         block_duration_sec: float = 0.12,
-        speech_rms_threshold: float = 0.005,
-        burst_ratio: float = 3.5,
-        exclamation_rms_min: float = 0.009,
-        sigh_rms_min: float = 0.004,
-        sigh_zcr_min: float = 0.07,
-        exclamation_min_sec: float = 0.16,
-        sigh_min_sec: float = 0.24,
-        burst_max_sec: float = 3.5,
+        speech_rms_threshold: float = 0.006,
+        burst_ratio: float = 8.0,
+        exclamation_rms_min: float = 0.032,
+        sigh_rms_min: float = 0.0045,
+        sigh_rms_max: float = 0.025,
+        sigh_zcr_min: float = 0.14,
+        exclamation_min_sec: float = 0.18,
+        sigh_min_sec: float = 0.35,
+        burst_max_sec: float = 2.5,
     ) -> None:
         self.device = device
         self.sample_rate = sample_rate
@@ -95,6 +96,7 @@ class AudioTracker:
         self.burst_ratio = burst_ratio
         self.exclamation_rms_min = exclamation_rms_min
         self.sigh_rms_min = sigh_rms_min
+        self.sigh_rms_max = sigh_rms_max
         self.sigh_zcr_min = sigh_zcr_min
         self.exclamation_min_sec = exclamation_min_sec
         self.sigh_min_sec = sigh_min_sec
@@ -109,7 +111,8 @@ class AudioTracker:
         self._silence_sec: float = 0.0
         self._last_chunk_ts: float | None = None
 
-        self._noise_floor: float = 0.002
+        self._noise_floor: float = 0.0015
+        self._speech_baseline: float = 0.015
         self._floor_initialized: bool = False
 
         self._exclaim_since: float | None = None
@@ -150,18 +153,25 @@ class AudioTracker:
                     5,
                 )
 
-            eff_speech_th = max(self.speech_rms_threshold, self._noise_floor * 2.4)
+            eff_speech_th = max(self.speech_rms_threshold, self._noise_floor * 2.5)
             speaking = rms >= eff_speech_th
             if speaking:
                 self._speech_sec = round(self._speech_sec + dt, 2)
+                # Track normal conversational speaking level (ignoring shout spikes)
+                if rms < self.exclamation_rms_min:
+                    self._speech_baseline = round(0.90 * self._speech_baseline + 0.10 * rms, 5)
             else:
                 self._silence_sec = round(self._silence_sec + dt, 2)
 
             # Reject razor-sharp impulsive pops/coughs/desk taps on a single chunk (very high crest factor)
             is_sharp_impulse = crest >= 6.8
 
-            # Cue 1: Frustrated exclamation ("WHAATT!", "ugh!", groan) — loud relative to room floor, any ZCR
-            exclaim_th = max(self.exclamation_rms_min, self._noise_floor * self.burst_ratio)
+            # Cue 1: Loud frustrated exclamation ("WHAATT!", raised voice) — clearly louder than normal speech
+            exclaim_th = max(
+                self.exclamation_rms_min,
+                self._speech_baseline * 1.8,
+                self._noise_floor * self.burst_ratio,
+            )
             is_exclaim = (rms >= exclaim_th) and not is_sharp_impulse
 
             if is_exclaim:
@@ -177,13 +187,17 @@ class AudioTracker:
                     self._last_burst_kind = "exclamation"
             else:
                 self._exclaim_miss += 1
-                if self._exclaim_miss > 1:  # allow 1 brief dip chunk inside a word
+                if self._exclaim_miss > 1:
                     self._exclaim_since = None
                     self._exclaim_counted = False
 
-            # Cue 2: Breathy sigh / heavy exhalation — softer RMS above floor + breathy ZCR (>= 0.07)
-            sigh_th = max(self.sigh_rms_min, self._noise_floor * 2.2)
-            is_sigh = (rms >= sigh_th) and (zcr >= self.sigh_zcr_min) and not is_sharp_impulse
+            # Cue 2: Sustained breathy sigh — moderate RMS + high unvoiced ZCR (>= 0.14) for >= 0.35s
+            sigh_th = max(self.sigh_rms_min, self._noise_floor * 2.5)
+            is_sigh = (
+                (sigh_th <= rms <= self.sigh_rms_max)
+                and (zcr >= self.sigh_zcr_min)
+                and not is_sharp_impulse
+            )
 
             if is_sigh:
                 self._sigh_miss = 0
@@ -296,6 +310,7 @@ class AudioTracker:
             self._silence_sec = 0.0
             self._last_chunk_ts = time.monotonic()
             self._floor_initialized = False
+            self._speech_baseline = 0.015
             self._exclaim_since = None
             self._exclaim_miss = 0
             self._exclaim_counted = False

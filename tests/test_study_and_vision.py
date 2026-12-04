@@ -87,28 +87,37 @@ def test_vision_and_audio_trackers_unknown_when_stopped() -> None:
     assert asnap.mic_ok is False and asnap.is_speaking is None and asnap.rms_level == 0.0
     assert asnap.status_label == "Mic Offline"
 
-    # Adaptive noise floor + realistic laptop-mic sigh & "WHAATT" exclamation detection
+    # Adaptive noise floor + normal speech rejection + sigh & loud "WHAATT" detection
     at._process_chunk(0.0014, 0.04, now=1.0)
     at._process_chunk(0.0014, 0.04, now=1.12)
-    # 1. Soft breathy sigh (~0.006 RMS, ZCR ~0.10, lasting ~0.36s)
-    at._process_chunk(0.006, 0.10, now=2.0)
-    at._process_chunk(0.007, 0.11, now=2.12)
-    snap_sigh = at._process_chunk(0.006, 0.10, now=2.28)
+
+    # 0. Normal speaking voice (~0.015–0.022 RMS, ZCR ~0.07) -> Speaking, NOT a burst!
+    for t in (1.5, 1.62, 1.74, 1.86):
+        snap_norm = at._process_chunk(0.018, 0.07, now=t)
+    assert snap_norm.speaking is True and snap_norm.vocal_burst_count == 0
+
+    # Quiet gap
+    at._process_chunk(0.0014, 0.04, now=2.1)
+    at._process_chunk(0.0014, 0.04, now=2.22)
+
+    # 1. Sustained breathy sigh (~0.008 RMS, high unvoiced ZCR ~0.16, lasting >= 0.35s)
+    for t in (3.0, 3.12, 3.24, 3.38):
+        snap_sigh = at._process_chunk(0.008, 0.16, now=t)
     assert snap_sigh.vocal_burst_count == 1 and snap_sigh.last_burst_kind == "sigh"
 
     # Quiet gap
-    at._process_chunk(0.0014, 0.04, now=3.0)
-    at._process_chunk(0.0014, 0.04, now=3.12)
+    at._process_chunk(0.0014, 0.04, now=4.0)
+    at._process_chunk(0.0014, 0.04, now=4.12)
 
-    # 2. Loud voiced "WHAATT!" (~0.015 RMS, low vowel ZCR ~0.05, lasting ~0.24s)
-    at._process_chunk(0.015, 0.05, now=4.0)
-    snap_exclaim = at._process_chunk(0.018, 0.05, now=4.20)
+    # 2. Loud raised "WHAATT!" (~0.045 RMS, vowel ZCR ~0.06, lasting >= 0.18s)
+    at._process_chunk(0.042, 0.06, now=5.0)
+    snap_exclaim = at._process_chunk(0.046, 0.06, now=5.20)
     assert snap_exclaim.vocal_burst_count == 2 and snap_exclaim.last_burst_kind == "exclamation"
 
     # 3. Single razor-sharp desk tap / cough impulse (crest factor > 7) is rejected
-    at._process_chunk(0.0014, 0.04, now=5.0)
-    at._process_chunk(0.0014, 0.04, now=5.12)
-    snap_tap = at._process_chunk(0.02, 0.25, now=6.0, peak=0.18)
+    at._process_chunk(0.0014, 0.04, now=6.0)
+    at._process_chunk(0.0014, 0.04, now=6.12)
+    snap_tap = at._process_chunk(0.05, 0.25, now=7.0, peak=0.40)
     assert snap_tap.vocal_burst_count == 2
 
     # Female neural TTS voices configured & deterministic cache path

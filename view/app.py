@@ -51,11 +51,12 @@ audio_cfg = CFG.get("audio", {})
 AUDIO_TRACKER = AudioTracker(
     sample_rate=int(audio_cfg.get("sample_rate", 16000)),
     block_duration_sec=float(audio_cfg.get("block_duration_sec", 0.12)),
-    speech_rms_threshold=float(audio_cfg.get("speech_rms_threshold", 0.005)),
-    burst_ratio=float(audio_cfg.get("burst_ratio", 3.5)),
-    exclamation_rms_min=float(audio_cfg.get("exclamation_rms_min", 0.009)),
-    sigh_rms_min=float(audio_cfg.get("sigh_rms_min", 0.004)),
-    sigh_zcr_min=float(audio_cfg.get("sigh_zcr_min", 0.07)),
+    speech_rms_threshold=float(audio_cfg.get("speech_rms_threshold", 0.006)),
+    burst_ratio=float(audio_cfg.get("burst_ratio", 8.0)),
+    exclamation_rms_min=float(audio_cfg.get("exclamation_rms_min", 0.032)),
+    sigh_rms_min=float(audio_cfg.get("sigh_rms_min", 0.0045)),
+    sigh_rms_max=float(audio_cfg.get("sigh_rms_max", 0.025)),
+    sigh_zcr_min=float(audio_cfg.get("sigh_zcr_min", 0.14)),
 )
 
 
