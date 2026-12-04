@@ -230,3 +230,18 @@ def test_session_manager_delete_session(tmp_path: Path) -> None:
     assert mgr.delete_session(s_wipe.session_id, delete_log=True) is True
     assert mgr.get(s_wipe.session_id) is None
     assert not s_wipe.log_path.exists()
+
+    # Clear all results wipes raw dir, processed dir, assignments.json, and active sessions
+    raw_dir = tmp_path / "raw_clear"
+    proc_dir = tmp_path / "proc_clear"
+    raw_dir.mkdir()
+    proc_dir.mkdir()
+    (raw_dir / "P001.jsonl").write_text("{}\n", encoding="utf-8")
+    (proc_dir / "trials.csv").write_text("a,b\n", encoding="utf-8")
+    mgr.create_session("P_ACTIVE", expertise_group="intermediate")
+    summary = mgr.clear_all_results(clear_active_sessions=True, raw_dir=raw_dir, processed_dir=proc_dir)
+    assert summary["raw_files"] == 1 and summary["processed_items"] == 1 and summary["sessions"] == 1
+    assert not list(raw_dir.glob("*.jsonl"))
+    assert not list(proc_dir.iterdir())
+    assert not mgr.counter.path.exists()
+    assert len(mgr.sessions) == 0

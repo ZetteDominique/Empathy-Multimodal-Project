@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import time
 import urllib.parse
@@ -516,3 +517,45 @@ class SessionManager:
         else:
             sess.log("session_removed_by_admin")
         return True
+
+    def clear_all_results(
+        self,
+        clear_active_sessions: bool = True,
+        raw_dir: Path = RAW_DIR,
+        processed_dir: Path | None = None,
+    ) -> dict[str, int]:
+        """Wipe saved JSONL logs, processed outputs, counterbalancing counts, and optionally active sessions."""
+        proc_dir = processed_dir if processed_dir is not None else (DATA_DIR / "processed")
+        removed_raw = 0
+        if raw_dir.exists():
+            for f in raw_dir.glob("*.jsonl"):
+                try:
+                    f.unlink()
+                    removed_raw += 1
+                except OSError:
+                    pass
+        removed_proc = 0
+        if proc_dir.exists():
+            for child in list(proc_dir.iterdir()):
+                try:
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink()
+                    removed_proc += 1
+                except OSError:
+                    pass
+        if self.counter.path.exists():
+            try:
+                self.counter.path.unlink()
+            except OSError:
+                pass
+        removed_sessions = 0
+        if clear_active_sessions:
+            removed_sessions = len(self.sessions)
+            self.sessions.clear()
+        return {
+            "raw_files": removed_raw,
+            "processed_items": removed_proc,
+            "sessions": removed_sessions,
+        }

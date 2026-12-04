@@ -1294,7 +1294,7 @@ def admin_page() -> None:
                                                     "Session & log deleted." if del_log else "Session removed (log file kept).",
                                                     type="info",
                                                 )
-                                                render_sessions_table()
+                                                render_admin() if del_log else render_sessions_table()
 
                                             ui.button("Remove (Keep Log)", on_click=lambda: do_rm(False), color="warning").props("outline size=sm")
                                             ui.button("Delete + Log", on_click=lambda: do_rm(True), color="negative").props("size=sm")
@@ -1323,9 +1323,42 @@ def admin_page() -> None:
                     csv_bytes = df.to_csv(index=False).encode("utf-8")
                     ui.download(csv_bytes, f"empathy_{which}.csv")
 
-                with ui.row().classes("gap-2 flex-wrap"):
-                    ui.button("Download trials.csv", on_click=lambda: download_csv("trials"), color="primary").props("outline size=sm icon=download")
-                    ui.button("Download interventions.csv", on_click=lambda: download_csv("interventions"), color="primary").props("outline size=sm icon=download")
+                def confirm_clear_all() -> None:
+                    RAW_DIR.mkdir(parents=True, exist_ok=True)
+                    n_files = len(list(RAW_DIR.glob("*.jsonl")))
+                    with ui.dialog() as dlg, ui.card().classes("p-5 max-w-md gap-3"):
+                        ui.label("Are you sure you want to clear all results & analysis data?").classes(
+                            "text-base font-bold text-rose-700"
+                        )
+                        ui.label(
+                            f"This will permanently delete {n_files} raw telemetry file(s) in data/raw/, "
+                            "clear generated CSVs/plots in data/processed/, and reset counterbalancing counts to 0."
+                        ).classes("text-sm text-slate-600 leading-relaxed")
+                        clear_active_cb = ui.checkbox("Also clear active sessions in memory", value=True).classes("text-xs text-slate-700")
+                        with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                            ui.button("Cancel", on_click=dlg.close).props("flat size=sm")
+
+                            def do_clear() -> None:
+                                clear_active = bool(clear_active_cb.value)
+                                summary = MANAGER.clear_all_results(clear_active_sessions=clear_active)
+                                if clear_active:
+                                    app.storage.user.pop("session_id", None)
+                                    app.storage.user.pop("workspace_sid", None)
+                                dlg.close()
+                                ui.notify(
+                                    f"Cleared {summary['raw_files']} log(s), {summary['sessions']} session(s), and reset counts.",
+                                    type="positive",
+                                )
+                                render_admin()
+
+                            ui.button("Yes, Clear Everything", on_click=do_clear, color="negative").props("size=sm")
+                    dlg.open()
+
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    with ui.row().classes("gap-2 flex-wrap"):
+                        ui.button("Download trials.csv", on_click=lambda: download_csv("trials"), color="primary").props("outline size=sm icon=download")
+                        ui.button("Download interventions.csv", on_click=lambda: download_csv("interventions"), color="primary").props("outline size=sm icon=download")
+                    ui.button("Clear All Results & Logs", on_click=confirm_clear_all, color="negative").props("outline size=sm icon=delete_forever")
 
                 RAW_DIR.mkdir(parents=True, exist_ok=True)
                 files = sorted(RAW_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
