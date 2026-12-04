@@ -4,3 +4,4 @@ set=B
 focus_line=10
 bug_types=missing_comma,wrong_operator
 hint=Check whether testing for even numbers needs integer division (/) or the remainder operator (%).
+deep_hint=Add the missing comma on line 15: 'printf("%d\n", evens);'. Then change 'if (x / 2 == 0)' on line 10 to 'if (x % 2 == 0)'.

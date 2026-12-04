@@ -4,3 +4,4 @@ set=C
 focus_line=10
 bug_types=missing_semicolon,infinite_loop
 hint=Inside the while loop, check whether n = n % 10 removes the last digit or repeats forever instead of n / 10.
+deep_hint=Add the missing semicolon at the end of 'printf("%d\n", sum);' on line 13. Then change 'n = n % 10;' on line 10 to 'n = n / 10;' so the loop finishes.

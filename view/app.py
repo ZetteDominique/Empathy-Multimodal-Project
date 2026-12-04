@@ -308,6 +308,9 @@ def _render_debrief(session: SessionState) -> None:
 def _render_workspace(session: SessionState, refresh, timers: list) -> None:
     _sync_hardware(session)
     session.start_current_task(force=False)
+    if session.use_audio:
+        # Ignore any leftover vocal bursts from previous tasks so fresh tasks start clean
+        session.behavior._seen_vocal_bursts = int(AUDIO_TRACKER.get_snapshot().vocal_burst_count or 0)
     task = session.current_task()
     if task is None:
         ui.label("No task configured.").classes("text-rose-600 p-6")
@@ -568,7 +571,9 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         if not decision.should_intervene:
             return
 
-        outcome = compute_adaptation(session, decision, run_result, explanation, task_hint=task.hint)
+        outcome = compute_adaptation(
+            session, decision, run_result, explanation, task_hint=task.hint, task_deep_hint=task.deep_hint
+        )
         now = time.monotonic()
         session.last_intervention_mono = now
         refs["awaiting_recovery"] = True
@@ -1287,22 +1292,12 @@ def admin_page() -> None:
                 ).classes("text-xs text-slate-500")
 
                 with ui.row().classes("w-full items-end gap-3 flex-wrap"):
-                    pid_in = ui.input("Participant ID (e.g. P001)").classes("w-44").props("outlined dense")
+                    pid_in = ui.input("Participant ID (e.g. P001)").classes("w-48").props("outlined dense")
                     exp_sel = ui.select(
                         {"novice": "Novice", "intermediate": "Intermediate"},
                         value="novice",
                         label="Expertise Group",
-                    ).classes("w-40").props("outlined dense")
-                    order_sel = ui.select(
-                        {
-                            "auto": "Auto (Counterbalanced)",
-                            "verbal_first": "Test: Verbal Sympathy first",
-                            "implicit_first": "Test: Implicit first",
-                            "control_first": "Test: Control first",
-                        },
-                        value="auto",
-                        label="Condition Order",
-                    ).classes("w-60").props("outlined dense")
+                    ).classes("w-44").props("outlined dense")
                     cam_cb = ui.checkbox("Enable Vision (Webcam)", value=False)
                     mic_cb = ui.checkbox("Enable Audio (RMS only)", value=False)
                     show_sens_cb = ui.checkbox("Show Sensors card", value=False)
@@ -1315,11 +1310,6 @@ def admin_page() -> None:
                     if not pid:
                         ui.notify("Please enter a Participant ID.", type="warning")
                         return
-                    override_map = {
-                        "verbal_first": ["verbal", "implicit", "control"],
-                        "implicit_first": ["implicit", "verbal", "control"],
-                        "control_first": ["control", "verbal", "implicit"],
-                    }
                     sess = MANAGER.create_session(
                         pid,
                         expertise_group=str(exp_sel.value),
@@ -1328,7 +1318,6 @@ def admin_page() -> None:
                         use_audio=bool(mic_cb.value),
                         show_sensors_panel=bool(show_sens_cb.value),
                         skip_practice=bool(skip_prac_cb.value),
-                        condition_order_override=override_map.get(str(order_sel.value)),
                     )
                     created_box.clear()
                     with created_box:

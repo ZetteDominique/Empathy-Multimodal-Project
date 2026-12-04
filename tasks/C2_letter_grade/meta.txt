@@ -4,3 +4,4 @@ set=C
 focus_line=13
 bug_types=undeclared_identifier,missing_break
 hint=Check whether every case in the switch statement has a break so it does not fall through to the next grade.
+deep_hint=Fix '&scor' to '&score' on line 5. Then add 'break;' right after 'printf("B\n");' inside case 8.

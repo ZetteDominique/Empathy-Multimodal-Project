@@ -67,12 +67,12 @@ behavior:
 
   # Multimodal triggers (toggle off easily if a lab room is noisy)
   enable_facial_trigger: true
-  facial_cooldown_sec: 15.0
+  facial_cooldown_sec: 12.0
   enable_vocal_trigger: true
-  vocal_cooldown_sec: 12.0
+  vocal_cooldown_sec: 6.0
   enable_gaze_trigger: true
   gaze_distracted_sec: 6.0
-  gaze_cooldown_sec: 22.0
+  gaze_cooldown_sec: 20.0
 
   # Intervention scheduler (identical across Control, Verbal, and Implicit)
   scheduler:
@@ -123,6 +123,11 @@ messages:
       - "Several runs failed in a row. Check {line_hint}: {clue}"
       - "Hint after repeated errors: {clue}"
       - "Still stuck near {line_hint}. Helpful clue: {clue}"
+    deep_stuck_clues:
+      - "Step-by-step clue: {deep_clue}"
+      - "Detailed debugging clue: {deep_clue}"
+      - "Next fix step: {deep_clue}"
+      - "Exact area to adjust: {deep_clue}"
     rapid_undo:
       - "Several undos detected. Pause edits and inspect {line_hint}."
       - "Rapid edit reversals detected. Review the logic at {line_hint}."
@@ -176,20 +181,25 @@ messages:
       - "Don't let that first error discourage you, even experienced C developers trip over issues like this. {short_reason} Have a close look at {line_hint}, you are on the right track!"
       - "Bugs on the first run can be annoying, so remember it happens to everyone learning or debugging. {short_reason} Start by checking {line_hint}, you will get it sorted out!"
     fail_streak:
-      - "Back-to-back errors can be really frustrating, and every coder hits streaks like this. {short_reason} Take a quick breath and check {line_hint}, you are closer than it feels!"
-      - "Running into another failure is tough, though debugging streaks happen to all of us. {short_reason} Focus gently on {line_hint}, you have got the skills to crack this!"
-      - "I know seeing consecutive errors feels tiring, and it is totally normal on tricky C bugs. {short_reason} Step back for a second and inspect {line_hint}, you can figure it out!"
-      - "Stubborn bugs like this can wear anyone down, so do not be hard on yourself. {short_reason} Take another calm look at {line_hint}, you are making progress!"
+      - "Back-to-back errors can be really frustrating, and every coder hits streaks like this. Here is a small clue for {line_hint}: {clue} You are closer than it feels!"
+      - "Running into another failure is tough, though debugging streaks happen to all of us. Quick clue near {line_hint}: {clue} You have got the skills to crack this!"
+      - "I know seeing consecutive errors feels tiring, and it is totally normal on tricky C bugs. Check {line_hint}: {clue} Take a breath, you can figure it out!"
+      - "Stubborn bugs like this can wear anyone down, so do not be hard on yourself. Clue for {line_hint}: {clue} You are making real progress!"
     same_error_stuck:
       - "Seeing the exact same error twice in a row is super frustrating, and it happens to everyone in C! Here is a small clue for {line_hint}: {clue} You got this!"
       - "I know how annoying it is when the same error keeps popping back up. Do not worry — look closely at {line_hint}: {clue} You are about to nail it!"
       - "That same stubborn error again? Totally normal, C messages can be sneaky. Try checking {line_hint}: {clue} Take a breath, you can fix this!"
       - "Hitting the same snag twice can really test your patience, so hang in there! Quick clue for {line_hint}: {clue} You are closer than you think!"
     heavy_fail_streak:
-      - "I know being stuck after several tries feels exhausting, and you are doing great by sticking with it! Let me give you a clearer clue for {line_hint}: {clue} You can definitely crack this!"
-      - "Three or more errors in a row would frustrate any programmer, so please do not feel discouraged! Here is a helpful hint for {line_hint}: {clue} Take it one step at a time, you got this!"
+      - "I know being stuck after three tries feels exhausting, and you are doing great by sticking with it! Let me give you a clearer clue for {line_hint}: {clue} You can definitely crack this!"
+      - "Three errors in a row would frustrate any programmer, so please do not feel discouraged! Here is a bigger hint for {line_hint}: {clue} Take it one step at a time, you got this!"
       - "This bug is being really stubborn, and I admire your persistence! To help lighten the load around {line_hint}: {clue} You are almost at the finish line!"
       - "Running into repeated failures is tough on anyone's patience, so take a deep breath. Here is a solid clue for {line_hint}: {clue} You have got what it takes to solve this!"
+    deep_stuck_clues:
+      - "Hey, you have been working super hard on this and I am proud of you for not giving up! Let me walk you right to the fix: {deep_clue} Try that out, you got this!"
+      - "This one has been a real battle, and every developer hits walls like this sometimes! Here is a much clearer clue to help you break through: {deep_clue} You are right there!"
+      - "Do not stress at all — debugging C can be tough, and you are doing awesome sticking with it! Here is a step-by-step clue: {deep_clue} Go crush it!"
+      - "You have earned a big helping hand after pushing through so many tries! Follow this clue: {deep_clue} You are about to see all green tests!"
     rapid_undo:
       - "Undoing edits quickly can feel stressful, and rewinding back and forth is super common when hunting a bug. Pause for a breath and inspect {line_hint}, you will spot it soon!"
       - "Going back and forth on edits is frustrating, though almost everyone debugs that way sometimes. Give yourself a calm moment to check {line_hint}, you are doing fine!"

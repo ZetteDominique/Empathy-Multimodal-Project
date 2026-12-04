@@ -24,6 +24,7 @@ class CTask:
     focus_line: int | None
     bug_types: tuple[str, ...] = ()
     hint: str = ""
+    deep_hint: str = ""
     tests: tuple[dict, ...] = field(default_factory=tuple)
     folder: Path | None = None
 
@@ -79,6 +80,7 @@ def load_tasks(tasks_dir: Path = TASKS_DIR) -> dict[str, CTask]:
             focus_line=int(focus) if focus.isdigit() else None,
             bug_types=tuple(b for b in meta.get("bug_types", "").split(",") if b),
             hint=meta.get("hint", "").strip(),
+            deep_hint=meta.get("deep_hint", "").strip(),
             tests=_load_tests(folder),
             folder=folder,
         )

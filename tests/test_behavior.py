@@ -192,3 +192,6 @@ def test_same_error_stuck_and_heavy_fail_streak_progression() -> None:
 
     d3 = bm.record_run(now=20.0, outcome="compile_error", compiled=False, error_type="missing_paren", target_line=15)
     assert d3.trigger == "heavy_fail_streak" and d3.severity == 3
+
+    d4 = bm.record_run(now=25.0, outcome="compile_error", compiled=False, error_type="missing_paren", target_line=15)
+    assert d4.trigger == "deep_stuck_clues" and d4.severity == 3

@@ -4,3 +4,4 @@ set=A
 focus_line=13
 bug_types=missing_semicolon,off_by_one
 hint=Remember C array indices start at 0 and stop at n - 1.
+deep_hint=First add a semicolon at the end of 'int sum = 0;' on line 6. Then change the second loop on line 13 to 'for (i = 0; i < n; i++)'.

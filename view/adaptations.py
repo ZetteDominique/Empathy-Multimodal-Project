@@ -105,6 +105,7 @@ def compute_adaptation(
     run_result: dict | None,
     explanation: Explanation | None,
     task_hint: str = "",
+    task_deep_hint: str = "",
 ) -> AdaptationOutcome:
     """Map a scheduled StruggleDecision to a condition-appropriate intervention."""
     cond = session.active_condition
@@ -112,10 +113,13 @@ def compute_adaptation(
     if target_line is None and explanation is not None:
         target_line = explanation.target_line
     clue = build_concrete_clue(run_result, explanation, task_hint=task_hint)
+    deep_clue = task_deep_hint.strip() if task_deep_hint.strip() else clue
 
     if cond in ("control", "verbal"):
         reason = short_factual_reason(run_result)
-        msg_id, text = session.pick_message(cond, decision.trigger, reason, target_line, clue=clue)
+        msg_id, text = session.pick_message(
+            cond, decision.trigger, reason, target_line, clue=clue, deep_clue=deep_clue
+        )
         return AdaptationOutcome(
             condition=cond,
             trigger=decision.trigger,
@@ -123,7 +127,7 @@ def compute_adaptation(
             target_line=target_line,
             message_id=msg_id,
             message_text=text,
-            clue_text=clue,
+            clue_text=deep_clue if decision.trigger == "deep_stuck_clues" else clue,
             adaptation_level=0,
         )
 
@@ -137,7 +141,7 @@ def compute_adaptation(
             target_line=target_line,
             message_id=None,
             message_text=None,
-            clue_text=clue,
+            clue_text=deep_clue if decision.trigger == "deep_stuck_clues" else clue,
             adaptation_level=level,
         )
 

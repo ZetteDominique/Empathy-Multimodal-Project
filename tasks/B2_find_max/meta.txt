@@ -4,3 +4,4 @@ set=B
 focus_line=5
 bug_types=undeclared_identifier,wrong_initialization
 hint=Think about what happens when all input numbers are negative if max starts at 0.
+deep_hint=Fix the typo 'maxx = x;' on line 11 to 'max = x;'. Then initialize max to the first input number (or a very small integer like -2147483647) instead of 0.

@@ -340,6 +340,7 @@ class SessionState:
         short_reason: str,
         target_line: int | None,
         clue: str = "",
+        deep_clue: str = "",
     ) -> tuple[str, str]:
         """Select a non-repeating message variant from the frozen bank in config.yaml."""
         bank = self.cfg.get("messages", {}).get(condition, {})
@@ -352,7 +353,10 @@ class SessionState:
         line_hint = f"line {target_line}" if target_line else "the relevant line"
         reason = short_reason.strip() if short_reason else "Review the output below."
         clue_txt = clue.strip() if clue else "Compare your logic carefully with the sample input and output."
-        text = variants[idx].format(line_hint=line_hint, short_reason=reason, clue=clue_txt)
+        deep_txt = deep_clue.strip() if deep_clue else clue_txt
+        text = variants[idx].format(
+            line_hint=line_hint, short_reason=reason, clue=clue_txt, deep_clue=deep_txt
+        )
         msg_id = f"{condition}:{trigger}:{idx}"
         return msg_id, text
 
@@ -481,11 +485,8 @@ class SessionManager:
             return sess
 
         exp = "intermediate" if expertise_group == "intermediate" else "novice"
-        if condition_order_override:
-            cond_order = list(condition_order_override)
-            set_order = ["A", "B", "C"]
-        else:
-            cond_order, set_order = self.counter.next_schedule(self.cfg, participant_id, exp)
+        _, set_order = self.counter.next_schedule(self.cfg, participant_id, exp)
+        cond_order = list(condition_order_override) if condition_order_override else ["verbal", "verbal", "verbal"]
         sess = SessionState(
             session_id=sid,
             participant_id=participant_id,

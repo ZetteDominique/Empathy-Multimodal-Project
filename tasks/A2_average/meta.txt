@@ -4,3 +4,4 @@ set=A
 focus_line=14
 bug_types=undeclared_identifier,integer_division
 hint=Dividing two ints in C drops the decimal part unless one value is cast to float or double.
+deep_hint=Change 'total += x;' on line 11 to 'sum += x;'. Then cast sum to float on line 14: 'average = (float) sum / n;'.

@@ -22,12 +22,12 @@ DEFAULT_BEHAVIOR_CONFIG = {
     "idle_post_run_grace_sec": 15.0,
     "gaze_away_trigger_sec": 5.0,
     "enable_facial_trigger": True,
-    "facial_cooldown_sec": 15.0,
+    "facial_cooldown_sec": 12.0,
     "enable_vocal_trigger": True,
-    "vocal_cooldown_sec": 12.0,
+    "vocal_cooldown_sec": 6.0,
     "enable_gaze_trigger": True,
     "gaze_distracted_sec": 6.0,
-    "gaze_cooldown_sec": 22.0,
+    "gaze_cooldown_sec": 20.0,
     "scheduler": {
         "cooldown_sec": 3.0,
         "max_interventions_per_task": 99,
@@ -315,6 +315,8 @@ class BehaviorMonitor:
 
         streak_th = int(self.cfg["fail_streak_threshold"])
         if self.fail_streak >= streak_th:
+            if self.fail_streak >= 4:
+                return self._schedule("deep_stuck_clues", 3, self.last_target_line, now)
             if self.fail_streak >= 3 or self.same_error_streak >= 3 or (
                 self.rolling_eq >= float(self.cfg["eq_high_threshold"]) and self.fail_streak >= 3
             ):

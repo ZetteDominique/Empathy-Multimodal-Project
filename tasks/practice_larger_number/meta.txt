@@ -4,3 +4,4 @@ set=practice
 focus_line=8
 bug_types=missing_semicolon
 hint=Check the end of the printf statement inside the if branch for a missing semicolon.
+deep_hint=Add a semicolon at the end of 'printf("%d\n", a);' on line 8.

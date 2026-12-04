@@ -232,7 +232,7 @@ class AudioTracker:
                 speech_sec=self._speech_sec,
                 silence_sec=self._silence_sec,
                 vocal_frustration_burst=recent_burst,
-                last_burst_kind=self._last_burst_kind if recent_burst else "",
+                last_burst_kind=self._last_burst_kind,
                 vocal_burst_count=self._vocal_burst_count,
                 updated_at=now,
                 error="",
