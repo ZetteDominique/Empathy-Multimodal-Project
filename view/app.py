@@ -77,9 +77,11 @@ def _tts_stop() -> None:
     ui.run_javascript("window.EmpathyTTS && window.EmpathyTTS.stop();")
 
 
-def _schedule_female_voice(session: SessionState, text: str, avatar_id: str | None) -> None:
-    """Synthesize natural female neural voice (edge-tts, cached offline) and play it on the active client."""
-    client = ui.context.client
+def _schedule_female_voice(
+    session: SessionState, text: str, avatar_id: str | None, client=None
+) -> None:
+    """Synthesize natural female neural voice (edge-tts, cached offline) and play it on the client."""
+    target_client = client if client is not None else ui.context.client
     voice = session.tts_voice
     rate = str(CFG.get("tts", {}).get("rate", "+0%"))
 
@@ -87,14 +89,15 @@ def _schedule_female_voice(session: SessionState, text: str, avatar_id: str | No
         url = await synthesize_to_url(text, voice=voice, rate=rate)
         if session.behavior.muted or not session.tts_enabled:
             return
+        if target_client is None or getattr(target_client, "is_deleted", False):
+            return
         try:
-            with client:
-                ui.run_javascript(
-                    f"window.EmpathyTTS && window.EmpathyTTS.playUrl("
-                    f"{json.dumps(url)}, {json.dumps(text)}, {json.dumps(avatar_id)});"
-                )
-        except Exception:
-            pass
+            target_client.run_javascript(
+                f"window.EmpathyTTS && window.EmpathyTTS.playUrl("
+                f"{json.dumps(url)}, {json.dumps(text)}, {json.dumps(avatar_id)});"
+            )
+        except Exception as exc:
+            print(f"[TTS] run_javascript failed: {exc}", flush=True)
 
     asyncio.create_task(_run())
 
@@ -240,6 +243,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
     assistant_name = CFG.get("app", {}).get("assistant_name", "Debbie")
     client_tag = f"ed_{session.session_id}_{int(time.time() * 1000) % 100000}"
     avatar_id = f"av_{client_tag}"
+    page_client = ui.context.client
 
     refs: dict = {
         "editor": None,
@@ -258,7 +262,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         # Suppress vocal burst self-triggering while Debbie speaks through laptop speakers
         est_sec = max(3.0, min(12.0, len(text) / 13.0 + 1.2))
         refs["tts_mute_mic_until"] = time.monotonic() + est_sec
-        _schedule_female_voice(session, text, avatar_id)
+        _schedule_female_voice(session, text, avatar_id, client=page_client)
 
     def maybe_log_recovery(action: str) -> None:
         """Log time-to-first-action (edit/run) right after an intervention (objective annoyance/recovery DV)."""
@@ -413,10 +417,10 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                         ui.label(assistant_name).classes("text-xs font-semibold text-slate-700")
                         if is_latest:
                             with ui.row().classes("items-center gap-1"):
-                                if cond == "verbal" and session.tts_enabled:
+                                if cond in ("control", "verbal") and session.tts_enabled:
                                     ui.button(
                                         icon="volume_up",
-                                        on_click=lambda t=msg["text"]: _schedule_female_voice(session, t, avatar_id),
+                                        on_click=lambda t=msg["text"]: speak_and_guard_mic(t),
                                     ).props("flat dense round size=xs color=primary").tooltip("Replay voice")
 
                                 def dismiss(m=msg) -> None:
@@ -453,7 +457,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             "dismissed": False,
         })
         spoke_tts = False
-        if cond == "verbal" and session.tts_enabled:
+        if cond in ("control", "verbal") and session.tts_enabled:
             speak_and_guard_mic(text)
             spoke_tts = True
         session.log(
@@ -502,7 +506,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 "dismissed": False,
             })
             spoke_tts = False
-            if outcome.condition == "verbal" and session.tts_enabled and not session.behavior.muted:
+            if outcome.condition in ("control", "verbal") and session.tts_enabled and not session.behavior.muted:
                 speak_and_guard_mic(outcome.message_text)
                 spoke_tts = True
             session.log(
@@ -958,7 +962,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                     with ui.column().classes("gap-0"):
                                         ui.label(assistant_name).classes("text-sm font-bold text-slate-800 leading-tight")
                                         ui.label("Coding Assistant").classes("text-[11px] text-slate-500 leading-tight")
-                                if cond == "verbal":
+                                if cond in ("control", "verbal"):
                                     def toggle_tts(e) -> None:
                                         session.tts_enabled = bool(e.value)
                                         if not session.tts_enabled:
@@ -966,10 +970,10 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                     ui.switch("Voice", value=session.tts_enabled, on_change=toggle_tts).props("dense size=xs")
 
                             # Female neural voice picker (Direct/Demo mode only — hidden from study participants)
-                            if session.demo_mode and cond == "verbal":
+                            if session.demo_mode and cond in ("control", "verbal"):
                                 def on_voice_change(e) -> None:
                                     session.tts_voice = str(e.value)
-                                    _schedule_female_voice(session, "Hi, I am Debbie. Ready to debug together!", avatar_id)
+                                    speak_and_guard_mic("Hi, I am Debbie. Ready to debug together!")
                                 ui.select(
                                     FEMALE_VOICES,
                                     value=session.tts_voice if session.tts_voice in FEMALE_VOICES else "en-US-AvaNeural",

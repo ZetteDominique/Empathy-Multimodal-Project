@@ -292,6 +292,7 @@ MONACO_HEAD_HTML = r"""
   window.EmpathyTTS = (() => {
     let activeAudio = null;
     let activeAvatarId = null;
+    let pendingPlay = null;
 
     function setPulse(avatarId, on) {
       if (!avatarId) return;
@@ -302,6 +303,7 @@ MONACO_HEAD_HTML = r"""
     }
 
     function stop() {
+      pendingPlay = null;
       if (activeAudio) {
         try { activeAudio.pause(); activeAudio.currentTime = 0; } catch (_) {}
         activeAudio = null;
@@ -354,12 +356,27 @@ MONACO_HEAD_HTML = r"""
         activeAudio = null;
         speakFallbackFemale(fallbackText, avatarId);
       };
-      audio.play().catch(() => {
+      audio.play().catch((err) => {
         setPulse(avatarId, false);
         activeAudio = null;
-        speakFallbackFemale(fallbackText, avatarId);
+        if (err && err.name === 'NotAllowedError') {
+          // Browser blocked autoplay before first click; play immediately on next user interaction
+          pendingPlay = { url, fallbackText, avatarId };
+        } else {
+          speakFallbackFemale(fallbackText, avatarId);
+        }
       });
     }
+
+    // Unlock queued audio on first user click/keydown if autoplay was blocked
+    const unlock = () => {
+      if (!pendingPlay) return;
+      const p = pendingPlay;
+      pendingPlay = null;
+      playUrl(p.url, p.fallbackText, p.avatarId);
+    };
+    window.addEventListener('pointerdown', unlock, true);
+    window.addEventListener('keydown', unlock, true);
 
     return { playUrl, speak: speakFallbackFemale, stop };
   })();

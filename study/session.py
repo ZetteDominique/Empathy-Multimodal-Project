@@ -27,9 +27,9 @@ RAW_DIR = DATA_DIR / "raw"
 ASSIGNMENTS_PATH = DATA_DIR / "assignments.json"
 
 CONDITION_DEBRIEF_LABELS = {
-    "control": "Neutral Control — brief factual line pointer without emotional language or UI changes",
-    "verbal": "Verbal Sympathy — explicit empathic encouragement (text + spoken TTS) with the same line pointer",
-    "implicit": "Implicit Readability Adaptation — silent line highlighting, simplified error output / diff, and focus mode",
+    "control": "Neutral Control — brief factual line pointer (neutral voice & text, no emotional language or UI changes)",
+    "verbal": "Verbal Sympathy — explicit empathic encouragement (warm voice & text) with the same line pointer",
+    "implicit": "Implicit Readability Adaptation — completely silent; line highlighting, inline error tooltip, simplified diff, and focus mode",
 }
 
 
