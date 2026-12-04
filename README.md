@@ -52,7 +52,8 @@ Surveys (Consent, Pre-Test, Post-Block Ratings, Final Ranking) are administered 
 
 ```cmd
 install.bat
-start.bat
+start.bat        :: Local only (http://localhost:8081)
+start_live.bat   :: Live HTTPS via Cloudflare Tunnel (https://...trycloudflare.com)
 ```
 
 - **Direct Workspace / Live Demo:** http://localhost:8081/
