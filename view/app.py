@@ -504,7 +504,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                         ui.label(assistant_name).classes("text-xs font-semibold text-slate-700")
                         if is_latest:
                             with ui.row().classes("items-center gap-1"):
-                                if cond in ("control", "verbal") and session.tts_enabled:
+                                if cond == "verbal" and session.tts_enabled:
                                     def replay_msg(m=msg) -> None:
                                         session.task_voice_replays += 1
                                         session.log(
@@ -555,7 +555,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             "dismissed": False,
         })
         spoke_tts = False
-        if cond in ("control", "verbal") and session.tts_enabled:
+        if cond == "verbal" and session.tts_enabled:
             speak_and_guard_mic(text)
             spoke_tts = True
         session.log(
@@ -617,7 +617,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 "dismissed": False,
             })
             spoke_tts = False
-            if outcome.condition in ("control", "verbal") and session.tts_enabled and not session.behavior.muted:
+            if outcome.condition == "verbal" and session.tts_enabled and not session.behavior.muted:
                 speak_and_guard_mic(outcome.message_text)
                 spoke_tts = True
             session.log(
@@ -1093,7 +1093,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                     with ui.column().classes("gap-0"):
                                         ui.label(assistant_name).classes("text-sm font-bold text-slate-800 leading-tight")
                                         ui.label("Coding Assistant").classes("text-[11px] text-slate-500 leading-tight")
-                                if cond in ("control", "verbal"):
+                                if cond == "verbal":
                                     def toggle_tts(e) -> None:
                                         session.tts_enabled = bool(e.value)
                                         session.task_voice_toggles += 1
@@ -1115,7 +1115,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                     ui.switch("Voice", value=session.tts_enabled, on_change=toggle_tts).props("dense size=xs")
 
                             # Female neural voice picker (Direct/Demo mode only — hidden from study participants)
-                            if session.demo_mode and cond in ("control", "verbal"):
+                            if session.demo_mode and cond == "verbal":
                                 def on_voice_change(e) -> None:
                                     session.tts_voice = str(e.value)
                                     speak_and_guard_mic("Hi, I am Debbie. Ready to debug together!")
@@ -1357,13 +1357,28 @@ def admin_page() -> None:
                     "and open the generated link. Between blocks, the app pauses for your Post-Block Google Form."
                 ).classes("text-xs text-slate-500")
 
+                # Row 1: Participant ID & Select Boxes
                 with ui.row().classes("w-full items-end gap-3 flex-wrap"):
                     pid_in = ui.input("Participant ID (e.g. P001)").classes("w-48").props("outlined dense")
                     exp_sel = ui.select(
-                        {"novice": "Novice", "intermediate": "Intermediate"},
+                        {"novice": "Novice (< CCPROG3)", "intermediate": "Intermediate (Finished CCPROG3)"},
                         value="novice",
                         label="Expertise Group",
-                    ).classes("w-44").props("outlined dense")
+                    ).classes("w-60").props("outlined dense")
+                    mode_sel = ui.select(
+                        {
+                            "research": "Research Study (Auto-Counterbalanced: Control / Verbal / Implicit)",
+                            "all_verbal": "Test Only: Full Verbal Sympathy (all 3 blocks)",
+                            "verbal_first": "Test Only: Verbal → Implicit → Control",
+                            "implicit_first": "Test Only: Implicit → Verbal → Control",
+                            "control_first": "Test Only: Control → Verbal → Implicit",
+                        },
+                        value="research",
+                        label="Study Condition Mode",
+                    ).classes("flex-1 min-w-[280px]").props("outlined dense")
+
+                # Row 2: Sensor & Practice Checkboxes separated cleanly below
+                with ui.row().classes("w-full items-center gap-4 flex-wrap pt-1"):
                     cam_cb = ui.checkbox("Enable Vision (Webcam)", value=False)
                     mic_cb = ui.checkbox("Enable Audio (RMS only)", value=False)
                     show_sens_cb = ui.checkbox("Show Sensors card", value=False)
@@ -1376,6 +1391,12 @@ def admin_page() -> None:
                     if not pid:
                         ui.notify("Please enter a Participant ID.", type="warning")
                         return
+                    override_map = {
+                        "all_verbal": ["verbal", "verbal", "verbal"],
+                        "verbal_first": ["verbal", "implicit", "control"],
+                        "implicit_first": ["implicit", "verbal", "control"],
+                        "control_first": ["control", "verbal", "implicit"],
+                    }
                     sess = MANAGER.create_session(
                         pid,
                         expertise_group=str(exp_sel.value),
@@ -1384,6 +1405,7 @@ def admin_page() -> None:
                         use_audio=bool(mic_cb.value),
                         show_sensors_panel=bool(show_sens_cb.value),
                         skip_practice=bool(skip_prac_cb.value),
+                        condition_order_override=override_map.get(str(mode_sel.value)),
                     )
                     created_box.clear()
                     with created_box:

@@ -27,8 +27,8 @@ RAW_DIR = DATA_DIR / "raw"
 ASSIGNMENTS_PATH = DATA_DIR / "assignments.json"
 
 CONDITION_DEBRIEF_LABELS = {
-    "control": "Neutral Control — brief factual line pointer (neutral voice & text, no emotional language or UI changes)",
-    "verbal": "Verbal Sympathy — explicit empathic encouragement (warm voice & text) with the same line pointer",
+    "control": "Neutral Control — brief factual text hints only (no voice, no emotional language, no UI changes)",
+    "verbal": "Verbal Sympathy — explicit spoken & written empathic encouragement with escalating clues",
     "implicit": "Implicit Readability Adaptation — completely silent; line highlighting, inline error tooltip, simplified diff, and focus mode",
 }
 
@@ -535,8 +535,11 @@ class SessionManager:
             return sess
 
         exp = "intermediate" if expertise_group == "intermediate" else "novice"
-        _, set_order = self.counter.next_schedule(self.cfg, participant_id, exp)
-        cond_order = list(condition_order_override) if condition_order_override else ["verbal", "verbal", "verbal"]
+        if condition_order_override:
+            cond_order = list(condition_order_override)
+            set_order = ["A", "B", "C"]
+        else:
+            cond_order, set_order = self.counter.next_schedule(self.cfg, participant_id, exp)
         sess = SessionState(
             session_id=sid,
             participant_id=participant_id,

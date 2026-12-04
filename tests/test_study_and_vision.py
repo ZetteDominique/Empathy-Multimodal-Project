@@ -227,11 +227,16 @@ def test_session_manager_delete_session(tmp_path: Path) -> None:
     mgr.counter = AssignmentCounter(tmp_path / "assignments.json")
 
     s_keep = mgr.create_session("P_KEEP", expertise_group="novice")
+    assert sorted(s_keep.condition_order) == ["control", "implicit", "verbal"]
     s_keep.log_path = tmp_path / "keep.jsonl"
     s_keep.log("ping")
     assert mgr.delete_session(s_keep.session_id, delete_log=False) is True
     assert mgr.get(s_keep.session_id) is None
     assert s_keep.log_path.exists()
+
+    s_all_v = mgr.create_session("P_VERBAL", expertise_group="novice", condition_order_override=["verbal", "verbal", "verbal"])
+    assert s_all_v.condition_order == ["verbal", "verbal", "verbal"]
+    mgr.delete_session(s_all_v.session_id, delete_log=True)
 
     s_wipe = mgr.create_session("P_WIPE", expertise_group="novice")
     s_wipe.log_path = tmp_path / "wipe.jsonl"
