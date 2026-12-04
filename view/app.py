@@ -50,9 +50,12 @@ VISION_TRACKER = VisionTracker(
 audio_cfg = CFG.get("audio", {})
 AUDIO_TRACKER = AudioTracker(
     sample_rate=int(audio_cfg.get("sample_rate", 16000)),
-    block_duration_sec=float(audio_cfg.get("block_duration_sec", 0.20)),
-    speech_rms_threshold=float(audio_cfg.get("speech_rms_threshold", 0.02)),
-    burst_ratio=float(audio_cfg.get("burst_ratio", 3.2)),
+    block_duration_sec=float(audio_cfg.get("block_duration_sec", 0.12)),
+    speech_rms_threshold=float(audio_cfg.get("speech_rms_threshold", 0.005)),
+    burst_ratio=float(audio_cfg.get("burst_ratio", 3.5)),
+    exclamation_rms_min=float(audio_cfg.get("exclamation_rms_min", 0.009)),
+    sigh_rms_min=float(audio_cfg.get("sigh_rms_min", 0.004)),
+    sigh_zcr_min=float(audio_cfg.get("sigh_zcr_min", 0.07)),
 )
 
 
@@ -204,7 +207,14 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         "struggle_lbl": None,
         "last_trigger_name": "none",
         "awaiting_recovery": False,
+        "tts_mute_mic_until": 0.0,
     }
+
+    def speak_and_guard_mic(text: str) -> None:
+        # Suppress vocal burst self-triggering while Debbie speaks through laptop speakers
+        est_sec = max(3.0, min(12.0, len(text) / 13.0 + 1.2))
+        refs["tts_mute_mic_until"] = time.monotonic() + est_sec
+        _schedule_female_voice(session, text, avatar_id)
 
     def maybe_log_recovery(action: str) -> None:
         """Log time-to-first-action (edit/run) right after an intervention (objective annoyance/recovery DV)."""
@@ -400,7 +410,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         })
         spoke_tts = False
         if cond == "verbal" and session.tts_enabled:
-            _schedule_female_voice(session, text, avatar_id)
+            speak_and_guard_mic(text)
             spoke_tts = True
         session.log(
             "congrats_shown",
@@ -449,7 +459,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             })
             spoke_tts = False
             if outcome.condition == "verbal" and session.tts_enabled and not session.behavior.muted:
-                _schedule_female_voice(session, outcome.message_text, avatar_id)
+                speak_and_guard_mic(outcome.message_text)
                 spoke_tts = True
             session.log(
                 "intervention_shown",
@@ -983,7 +993,8 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             else:
                 sensor_labels["a_details"].set_text(
                     f"Status: {aus.status_label}\n"
-                    f"RMS Level: {aus.rms_level:.4f} (floor {aus.noise_floor_rms:.4f})\n"
+                    f"RMS: {aus.rms_level:.4f} (floor {aus.noise_floor_rms:.4f})\n"
+                    f"ZCR: {aus.zcr:.3f}\n"
                     f"Speech Time: {aus.speech_sec:.1f}s\n"
                     f"Silence Time: {aus.silence_sec:.1f}s\n"
                     f"Vocal Bursts: #{aus.vocal_burst_count}"
@@ -1014,8 +1025,16 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         v_snap = _vision_snap_for(session)
         a_snap = _audio_snap_for(session)
 
-        # Check facial (AU4 brow furrow) & vocal (sigh/outburst) frustration triggers
-        mm_dec = session.behavior.check_multimodal_frustration(now, v_snap, a_snap)
+        # Ignore mic bursts caused by Debbie's own TTS coming out of laptop speakers
+        a_for_trigger = a_snap
+        if a_snap is not None and now < refs["tts_mute_mic_until"]:
+            session.behavior._seen_vocal_bursts = max(
+                session.behavior._seen_vocal_bursts, int(getattr(a_snap, "vocal_burst_count", 0) or 0)
+            )
+            a_for_trigger = None
+
+        # Check facial (AU4 brow furrow) & vocal (sigh/exclamation) frustration triggers
+        mm_dec = session.behavior.check_multimodal_frustration(now, v_snap, a_for_trigger)
         if mm_dec.detected:
             deliver_decision(mm_dec, session.last_run_result, session.last_explanation)
 

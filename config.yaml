@@ -16,8 +16,8 @@ tts:
 # Paste your team's Google Form URLs here (optional).
 # Supports {participant_id} and {block} placeholders for pre-filled Google Form links.
 google_forms:
-  post_block_url: ""
-  final_survey_url: ""
+  post_block_url: "https://docs.google.com/forms/d/e/1FAIpQLSd8daZX0e3UKQ6l4diYku2tY6e639eP86fIvxr1xrhMCk97UQ/viewform"
+  final_survey_url: "https://docs.google.com/forms/d/e/1FAIpQLSd8daZX0e3UKQ6l4diYku2tY6e639eP86fIvxr1xrhMCk97UQ/viewform"
 
 study:
   practice_task_id: "practice_larger"
@@ -68,9 +68,9 @@ behavior:
 
   # Multimodal frustration triggers (toggle off easily if a lab room is noisy)
   enable_facial_trigger: true
-  facial_cooldown_sec: 18.0
+  facial_cooldown_sec: 15.0
   enable_vocal_trigger: true
-  vocal_cooldown_sec: 18.0
+  vocal_cooldown_sec: 8.0
 
   # Intervention scheduler (identical across Control, Verbal, and Implicit)
   scheduler:
@@ -89,9 +89,12 @@ vision:
 
 audio:
   sample_rate: 16000
-  block_duration_sec: 0.20
-  speech_rms_threshold: 0.02          # adaptive noise floor also prevents aircon false triggers
-  burst_ratio: 3.2
+  block_duration_sec: 0.12
+  speech_rms_threshold: 0.005         # tuned for laptop mics (~0.001–0.002 quiet noise floor)
+  burst_ratio: 3.5
+  exclamation_rms_min: 0.009          # catches "WHAATT!" / groans even on soft laptop mics
+  sigh_rms_min: 0.004                 # catches softer breathy sighs (paired with ZCR >= 0.07)
+  sigh_zcr_min: 0.07
 
 # Frozen, length-matched message bank.
 # Placeholders: {line_hint} (e.g. "line 6"), {short_reason}
