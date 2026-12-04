@@ -10,6 +10,7 @@ class FakeVision:
     camera_ok: bool = True
     looking_at_screen: bool | None = True
     away_streak_sec: float = 0.0
+    current_gaze_away_sec: float = 0.0
     facial_frustrated: bool = False
 
 
@@ -17,6 +18,7 @@ class FakeVision:
 class FakeAudio:
     mic_ok: bool = True
     vocal_burst_count: int = 0
+    last_burst_kind: str = ""
 
 
 def test_jadud_error_quotient_exact_weights() -> None:
@@ -74,9 +76,9 @@ def test_guaranteed_first_failure_cooldown_and_cap() -> None:
     d2 = bm.record_run(now=20.0, outcome="compile_error", compiled=False, error_type="missing_semicolon", target_line=6)
     assert d2.detected and not d2.should_intervene and d2.suppressed_reason == "cooldown"
 
-    # Third failure after cooldown -> fires at severity 3
+    # Third failure after cooldown -> fires heavy_fail_streak at severity 3 (unlocks clue)
     d3 = bm.record_run(now=70.0, outcome="compile_error", compiled=False, error_type="missing_semicolon", target_line=6)
-    assert d3.detected and d3.should_intervene and d3.trigger == "fail_streak" and d3.severity == 3
+    assert d3.detected and d3.should_intervene and d3.trigger == "heavy_fail_streak" and d3.severity == 3
 
     # Fourth failure even after cooldown -> suppressed by per-task cap (max=2)
     d4 = bm.record_run(now=150.0, outcome="compile_error", compiled=False, error_type="missing_semicolon", target_line=6)
@@ -146,19 +148,47 @@ def test_relax_adaptation_after_productive_edits() -> None:
 
 
 def test_multimodal_facial_and_vocal_frustration_triggers() -> None:
-    bm = BehaviorMonitor({"facial_cooldown_sec": 18.0, "vocal_cooldown_sec": 18.0, "scheduler": {"cooldown_sec": 3.0}})
+    bm = BehaviorMonitor({
+        "facial_cooldown_sec": 15.0,
+        "vocal_cooldown_sec": 12.0,
+        "gaze_distracted_sec": 6.0,
+        "gaze_cooldown_sec": 20.0,
+        "scheduler": {"cooldown_sec": 3.0},
+    })
     bm.reset_task(now=0.0, focus_line=6)
 
-    # Sustained facial frustration (AU4) fires facial_frustration
+    # 1. Sustained facial frustration (AU4) fires facial_frustration
     df = bm.check_multimodal_frustration(now=10.0, vision_snapshot=FakeVision(facial_frustrated=True))
     assert df.detected and df.should_intervene and df.trigger == "facial_frustration"
 
-    # Second facial check within 18s facial cooldown does not re-fire
+    # Second facial check within 15s facial cooldown does not re-fire
     assert not bm.check_multimodal_frustration(now=15.0, vision_snapshot=FakeVision(facial_frustrated=True)).detected
 
-    # Vocal burst fires vocal_frustration once global cooldown (3s) has elapsed
-    dv = bm.check_multimodal_frustration(now=16.0, audio_snapshot=FakeAudio(vocal_burst_count=1))
-    assert dv.detected and dv.should_intervene and dv.trigger == "vocal_frustration"
+    # 2. Breathy sigh fires vocal_sigh
+    ds = bm.check_multimodal_frustration(now=16.0, audio_snapshot=FakeAudio(vocal_burst_count=1, last_burst_kind="sigh"))
+    assert ds.detected and ds.should_intervene and ds.trigger == "vocal_sigh"
 
-    # Same vocal_burst_count does not re-fire
-    assert not bm.check_multimodal_frustration(now=40.0, audio_snapshot=FakeAudio(vocal_burst_count=1)).detected
+    # 3. Loud exclamation ("WHAATT!") after vocal cooldown fires vocal_exclamation at severity 2
+    de = bm.check_multimodal_frustration(now=30.0, audio_snapshot=FakeAudio(vocal_burst_count=2, last_burst_kind="exclamation"))
+    assert de.detected and de.should_intervene and de.trigger == "vocal_exclamation" and de.severity == 2
+
+    # 4. Extended gaze away (>= 6s) fires gaze_distracted
+    dg = bm.check_multimodal_frustration(
+        now=36.0,
+        vision_snapshot=FakeVision(looking_at_screen=False, current_gaze_away_sec=7.2),
+    )
+    assert dg.detected and dg.should_intervene and dg.trigger == "gaze_distracted"
+
+
+def test_same_error_stuck_and_heavy_fail_streak_progression() -> None:
+    bm = BehaviorMonitor()
+    bm.reset_task(now=0.0, focus_line=15)
+
+    d1 = bm.record_run(now=10.0, outcome="compile_error", compiled=False, error_type="missing_paren", target_line=15)
+    assert d1.trigger == "guaranteed_first_error" and d1.severity == 1
+
+    d2 = bm.record_run(now=15.0, outcome="compile_error", compiled=False, error_type="missing_paren", target_line=15)
+    assert d2.trigger == "same_error_stuck" and d2.severity == 2
+
+    d3 = bm.record_run(now=20.0, outcome="compile_error", compiled=False, error_type="missing_paren", target_line=15)
+    assert d3.trigger == "heavy_fail_streak" and d3.severity == 3

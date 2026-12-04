@@ -1,5 +1,5 @@
 # EMPATHY Term Project — Central Study & Prototype Configuration
-# All thresholds, timing, counterbalancing, TTS voice, Google Form links, and frozen messages.
+# All thresholds, timing, counterbalancing, TTS voice, Google Form links, and scenario message banks.
 
 app:
   title: "C Debugging Workspace"
@@ -13,8 +13,7 @@ tts:
   voice: "en-US-AvaNeural"    # options: en-US-AvaNeural, en-US-AriaNeural, en-US-JennyNeural, en-PH-RosaNeural
   rate: "+0%"
 
-# Paste your team's Google Form URLs here (optional).
-# Supports {participant_id} and {block} placeholders for pre-filled Google Form links.
+# Live Google Form URLs (supports {participant_id} and {block} placeholders if pre-filled)
 google_forms:
   post_block_url: "https://docs.google.com/forms/d/e/1FAIpQLSd8daZX0e3UKQ6l4diYku2tY6e639eP86fIvxr1xrhMCk97UQ/viewform"
   final_survey_url: "https://docs.google.com/forms/d/e/1FAIpQLSd8daZX0e3UKQ6l4diYku2tY6e639eP86fIvxr1xrhMCk97UQ/viewform"
@@ -66,11 +65,14 @@ behavior:
   idle_post_run_grace_sec: 15.0
   gaze_away_trigger_sec: 5.0
 
-  # Multimodal frustration triggers (toggle off easily if a lab room is noisy)
+  # Multimodal triggers (toggle off easily if a lab room is noisy)
   enable_facial_trigger: true
   facial_cooldown_sec: 15.0
   enable_vocal_trigger: true
   vocal_cooldown_sec: 12.0
+  enable_gaze_trigger: true
+  gaze_distracted_sec: 6.0
+  gaze_cooldown_sec: 22.0
 
   # Intervention scheduler (identical across Control, Verbal, and Implicit)
   scheduler:
@@ -97,8 +99,8 @@ audio:
   sigh_rms_max: 0.025
   sigh_zcr_min: 0.14
 
-# Frozen, length-matched message bank.
-# Placeholders: {line_hint} (e.g. "line 6"), {short_reason}
+# Frozen, scenario-adaptive message bank (information content matched between Control & Verbal).
+# Placeholders: {line_hint} (e.g. "line 6"), {short_reason}, {clue} (concrete plain-language hint)
 messages:
   control:
     guaranteed_first_error:
@@ -107,10 +109,20 @@ messages:
       - "{short_reason} Review {line_hint} and try again."
       - "Issue detected near {line_hint}. {short_reason}"
     fail_streak:
-      - "{short_reason} Check {line_hint}."
-      - "Run failed again. {short_reason} Review {line_hint}."
+      - "Consecutive failure detected. {short_reason} Check {line_hint}."
+      - "Second run failed. {short_reason} Review {line_hint}."
       - "{short_reason} Focus on {line_hint} before running again."
       - "Still not passing. {short_reason} Inspect {line_hint}."
+    same_error_stuck:
+      - "Same error repeated near {line_hint}. {clue}"
+      - "Repeating error at {line_hint}. Clue: {clue}"
+      - "That same issue is still at {line_hint}. {clue}"
+      - "Repeated error detected. {clue}"
+    heavy_fail_streak:
+      - "Multiple consecutive failures. Clue for {line_hint}: {clue}"
+      - "Several runs failed in a row. Check {line_hint}: {clue}"
+      - "Hint after repeated errors: {clue}"
+      - "Still stuck near {line_hint}. Helpful clue: {clue}"
     rapid_undo:
       - "Several undos detected. Pause edits and inspect {line_hint}."
       - "Rapid edit reversals detected. Review the logic at {line_hint}."
@@ -125,17 +137,32 @@ messages:
       - "No edits for a while. Review the sample I/O and check {line_hint}."
       - "Paused on this task. Compare expected output with the logic at {line_hint}."
       - "Idle interval reached. Inspect {line_hint} and the compiler output."
-      - "Taking a pause? Re-check the task prompt and {line_hint}."
+      - "Re-check the task prompt and {line_hint}."
     facial_frustration:
       - "Debugging check: review {line_hint} and compare with the expected output."
       - "Inspect {line_hint} carefully before running the next test."
       - "Check the syntax and logic near {line_hint}."
       - "Review {line_hint} against the sample input and output."
+    vocal_sigh:
+      - "Pause check: review {line_hint} and the compiler output below."
+      - "Inspect {line_hint} carefully before your next run."
+      - "Check the logic near {line_hint} against the expected output."
+      - "Review {line_hint} and compare with the sample test case."
+    vocal_exclamation:
+      - "Issue check near {line_hint}. Clue: {clue}"
+      - "Inspect {line_hint} closely. {clue}"
+      - "Check {line_hint} before running again. {clue}"
+      - "Debugging pointer for {line_hint}: {clue}"
     vocal_frustration:
       - "Debugging check: review {line_hint} and the compiler output below."
       - "Inspect {line_hint} carefully before your next run."
       - "Check the logic near {line_hint} against the expected output."
       - "Review {line_hint} and the sample test case."
+    gaze_distracted:
+      - "Ready to continue? Review {line_hint} and the sample output."
+      - "Check {line_hint} when you resume editing."
+      - "Focus back on {line_hint} and compare against the prompt."
+      - "Inspect {line_hint} before the next run."
     task_passed:
       - "All tests passed."
       - "Program compiled and passed all test cases."
@@ -144,19 +171,29 @@ messages:
 
   verbal:
     guaranteed_first_error:
-      - "Hitting an early snag can feel frustrating, and almost every programmer runs into bugs like this right away. {short_reason} Take a look at {line_hint}, you got this!"
+      - "Hitting an early snag can feel frustrating, and almost every programmer runs into bugs right away. {short_reason} Take a look at {line_hint}, you got this!"
       - "Seeing a red error right away is never fun, though it is completely normal when debugging C. {short_reason} Check {line_hint} when you are ready, you can work through it!"
       - "Don't let that first error discourage you, even experienced C developers trip over issues like this. {short_reason} Have a close look at {line_hint}, you are on the right track!"
       - "Bugs on the first run can be annoying, so remember it happens to everyone learning or debugging. {short_reason} Start by checking {line_hint}, you will get it sorted out!"
     fail_streak:
-      - "Back-to-back errors can be really frustrating, and every coder hits stubborn streaks like this. {short_reason} Take a quick breath and check {line_hint}, you are closer than it feels!"
-      - "Running into another failure is tough, but debugging streaks happen to all of us. {short_reason} Focus gently on {line_hint}, you have got the skills to crack this!"
-      - "I know seeing repeated errors feels exhausting, and it is totally normal on tricky C bugs. {short_reason} Step back for a second and inspect {line_hint}, you can figure it out!"
-      - "Stubborn bugs like this can wear anyone down, so do not be hard on yourself. {short_reason} Take another calm look at {line_hint}, you are making progress and you got this!"
+      - "Back-to-back errors can be really frustrating, and every coder hits streaks like this. {short_reason} Take a quick breath and check {line_hint}, you are closer than it feels!"
+      - "Running into another failure is tough, though debugging streaks happen to all of us. {short_reason} Focus gently on {line_hint}, you have got the skills to crack this!"
+      - "I know seeing consecutive errors feels tiring, and it is totally normal on tricky C bugs. {short_reason} Step back for a second and inspect {line_hint}, you can figure it out!"
+      - "Stubborn bugs like this can wear anyone down, so do not be hard on yourself. {short_reason} Take another calm look at {line_hint}, you are making progress!"
+    same_error_stuck:
+      - "Seeing the exact same error twice in a row is super frustrating, and it happens to everyone in C! Here is a small clue for {line_hint}: {clue} You got this!"
+      - "I know how annoying it is when the same error keeps popping back up. Do not worry — look closely at {line_hint}: {clue} You are about to nail it!"
+      - "That same stubborn error again? Totally normal, C messages can be sneaky. Try checking {line_hint}: {clue} Take a breath, you can fix this!"
+      - "Hitting the same snag twice can really test your patience, so hang in there! Quick clue for {line_hint}: {clue} You are closer than you think!"
+    heavy_fail_streak:
+      - "I know being stuck after several tries feels exhausting, and you are doing great by sticking with it! Let me give you a clearer clue for {line_hint}: {clue} You can definitely crack this!"
+      - "Three or more errors in a row would frustrate any programmer, so please do not feel discouraged! Here is a helpful hint for {line_hint}: {clue} Take it one step at a time, you got this!"
+      - "This bug is being really stubborn, and I admire your persistence! To help lighten the load around {line_hint}: {clue} You are almost at the finish line!"
+      - "Running into repeated failures is tough on anyone's patience, so take a deep breath. Here is a solid clue for {line_hint}: {clue} You have got what it takes to solve this!"
     rapid_undo:
       - "Undoing edits quickly can feel stressful, and rewinding back and forth is super common when hunting a bug. Pause for a breath and inspect {line_hint}, you will spot it soon!"
-      - "Going back and forth on edits is frustrating, though almost everyone debugs that way sometimes. Give yourself a calm moment to check {line_hint}, you are doing fine, keep going!"
-      - "Rapid undos usually mean a bug is being stubborn, and that happens to every programmer. Take a breath, slow down, and review {line_hint}, you can definitely work this out!"
+      - "Going back and forth on edits is frustrating, though almost everyone debugs that way sometimes. Give yourself a calm moment to check {line_hint}, you are doing fine!"
+      - "Rapid undos usually mean a bug is being stubborn, and that happens to every programmer. Take a breath, slow down, and review {line_hint}, you can work this out!"
       - "Rewinding changes a lot can make anyone feel stuck, and it is completely normal while debugging C. Take a brief pause and look at {line_hint}, you have got this!"
     deletion_burst:
       - "Erasing big chunks of code can feel discouraging, and most programmers have been right where you are. Take a calm breath and inspect {line_hint}, you can rebuild and solve this!"
@@ -166,18 +203,33 @@ messages:
     idle:
       - "Staring at a stubborn bug can feel tiring, and needing extra time to think is completely normal. When you are ready, revisit the sample I/O and {line_hint}, you can crack this!"
       - "Taking a long pause on a tricky bug is totally okay, every coder needs quiet thinking time. Have a fresh look at the expected output and {line_hint}, you got this!"
-      - "Feeling stuck for a bit can be frustrating, though stepping back often helps things click. Gently compare the prompt with {line_hint} whenever you are ready, you will figure it out!"
+      - "Feeling stuck for a bit can be frustrating, though stepping back often helps things click. Gently compare the prompt with {line_hint} whenever you are ready!"
       - "Working through a tough spot takes patience, and it is normal for C bugs to need a pause. Take your time and check {line_hint} again, you are doing great!"
     facial_frustration:
       - "You look a little furrowed over that bug, and it is totally understandable when C is being stubborn. Take a quick breath and inspect {line_hint}, you are doing great!"
       - "I can tell this one looks frustrating, and every programmer gets that same debugging frown sometimes. Slow down for a moment and look at {line_hint}, you got this!"
       - "It looks like this bug is giving you a tough time, so do not be hard on yourself. Give {line_hint} one more calm look, you are closer than you think!"
       - "You look pretty focused and a bit stressed over this line, which is completely normal in C. Take a breath and re-check {line_hint}, you can crack it!"
+    vocal_sigh:
+      - "I heard that heavy sigh, and debugging C really can drain your energy. Take a slow breath, shake it off, and check {line_hint} — you are doing better than you think!"
+      - "That sounded like a tired sigh, and stubborn bugs have a way of doing that to all of us. Take a quick breather and look gently at {line_hint}, you got this!"
+      - "Sighing at a tricky C bug is practically a programmer rite of passage, so do not be hard on yourself. Whenever you are ready, inspect {line_hint} — you will get through it!"
+      - "I hear that sigh, and it is completely okay to feel worn down for a moment. Pause for two seconds and revisit {line_hint}, you are making real progress!"
+    vocal_exclamation:
+      - "Whoa, I heard that frustration! Bugs like this can make anyone want to yell at the screen. Step back for two seconds and check {line_hint}: {clue} You got this!"
+      - "I totally hear why you reacted like that — C bugs can be maddening! Take a quick breath and look closely at {line_hint}: {clue} You are going to beat this one!"
+      - "Sounds like that error really caught you off guard, and honestly, it frustrates every coder! Here is a quick clue for {line_hint}: {clue} Hang in there!"
+      - "I hear that disbelief, and you have every right to feel annoyed at a stubborn bug! Calmly check {line_hint}: {clue} You can definitely solve this!"
     vocal_frustration:
       - "Sounds like this bug is getting frustrating, and letting out a sigh is completely normal while debugging. Take a quick breath and inspect {line_hint}, you got this!"
       - "I hear that frustration, and stubborn C errors really can test anyone's patience. Pause for a second and check {line_hint}, you will get it working!"
       - "Sounds like that one is wearing on your nerves, which happens to every coder. Take a calm breath and look closely at {line_hint}, you are making real progress!"
       - "That sounded like a tough moment, so remember you are doing fine. Step back briefly and review {line_hint}, you can figure this out!"
+    gaze_distracted:
+      - "Looking away to clear your head? Taking a short visual break is totally fine when debugging. Whenever you are ready, start fresh at {line_hint} — you got this!"
+      - "I noticed you glanced away from the screen for a bit — stepping back for a few seconds often helps a bug jump out. Take a fresh look at {line_hint} when ready!"
+      - "Need a quick moment away from the code? Totally normal when staring at C! When you look back, try starting right at {line_hint} — you are doing fine!"
+      - "Taking a breather from the screen is completely okay. Whenever you are ready to jump back in, inspect {line_hint} and compare with the sample output — you got this!"
     task_passed:
       - "Awesome job! Your code compiled cleanly and passed every single test. Really well done!"
       - "Nice work! You tracked down the bug and got all the tests passing. You should feel proud of that!"

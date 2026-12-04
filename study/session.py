@@ -339,6 +339,7 @@ class SessionState:
         trigger: str,
         short_reason: str,
         target_line: int | None,
+        clue: str = "",
     ) -> tuple[str, str]:
         """Select a non-repeating message variant from the frozen bank in config.yaml."""
         bank = self.cfg.get("messages", {}).get(condition, {})
@@ -350,7 +351,8 @@ class SessionState:
         self._last_msg_idx[key] = idx
         line_hint = f"line {target_line}" if target_line else "the relevant line"
         reason = short_reason.strip() if short_reason else "Review the output below."
-        text = variants[idx].format(line_hint=line_hint, short_reason=reason)
+        clue_txt = clue.strip() if clue else "Compare your logic carefully with the sample input and output."
+        text = variants[idx].format(line_hint=line_hint, short_reason=reason, clue=clue_txt)
         msg_id = f"{condition}:{trigger}:{idx}"
         return msg_id, text
 
@@ -459,6 +461,7 @@ class SessionManager:
         use_audio: bool = False,
         show_sensors_panel: bool | None = None,
         skip_practice: bool = False,
+        condition_order_override: list[str] | None = None,
     ) -> SessionState:
         sid = uuid.uuid4().hex[:10]
         if demo_mode:
@@ -478,7 +481,11 @@ class SessionManager:
             return sess
 
         exp = "intermediate" if expertise_group == "intermediate" else "novice"
-        cond_order, set_order = self.counter.next_schedule(self.cfg, participant_id, exp)
+        if condition_order_override:
+            cond_order = list(condition_order_override)
+            set_order = ["A", "B", "C"]
+        else:
+            cond_order, set_order = self.counter.next_schedule(self.cfg, participant_id, exp)
         sess = SessionState(
             session_id=sid,
             participant_id=participant_id,

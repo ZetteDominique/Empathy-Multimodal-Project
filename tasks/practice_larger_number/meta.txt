@@ -3,3 +3,4 @@ title=Practice: Larger of Two Numbers
 set=practice
 focus_line=8
 bug_types=missing_semicolon
+hint=Check the end of the printf statement inside the if branch for a missing semicolon.

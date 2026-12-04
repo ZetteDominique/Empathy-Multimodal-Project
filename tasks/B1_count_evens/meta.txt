@@ -3,3 +3,4 @@ title=Count Even Numbers
 set=B
 focus_line=10
 bug_types=missing_comma,wrong_operator
+hint=Check whether testing for even numbers needs integer division (/) or the remainder operator (%).

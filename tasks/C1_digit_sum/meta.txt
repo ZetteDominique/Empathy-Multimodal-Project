@@ -3,3 +3,4 @@ title=Sum of Digits
 set=C
 focus_line=10
 bug_types=missing_semicolon,infinite_loop
+hint=Inside the while loop, check whether n = n % 10 removes the last digit or repeats forever instead of n / 10.

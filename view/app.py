@@ -144,10 +144,85 @@ def _open_switch_session_dialog(current_session: SessionState | None) -> None:
             ui.button("Direct / Demo Workspace", on_click=go_direct, color="secondary").props("outline dense")
 
         ui.separator().classes("my-1")
-        with ui.row().classes("w-full justify-between items-center text-xs"):
-            ui.link("Open Researcher Console (/admin)", "/admin").classes("text-indigo-600 underline")
+        with ui.row().classes("w-full justify-between items-center text-xs flex-wrap gap-2"):
+            with ui.row().classes("gap-3 items-center"):
+                ui.link("Dashboard (/)", "/").classes("text-slate-600 underline")
+                ui.link("Researcher Console (/admin)", "/admin").classes("text-indigo-600 underline")
             ui.button("Close", on_click=dlg.close).props("flat dense size=sm color=grey")
     dlg.open()
+
+
+def _render_dashboard() -> None:
+    """Landing dashboard on '/': choose Participant, Researcher / Admin, or Live Demo."""
+    saved_sid = app.storage.user.get("session_id")
+    resumable = MANAGER.get(saved_sid)
+    if resumable is not None and (resumable.demo_mode or resumable.stage == "debrief"):
+        resumable = None
+
+    with ui.column().classes("w-full max-w-4xl my-12 px-4 gap-6 items-center"):
+        # Header
+        with ui.column().classes("items-center text-center gap-1"):
+            ui.label("EMPATHY Study Platform").classes("text-3xl font-bold text-slate-900")
+            ui.label(
+                "C Debugging Workspace · Verbal Sympathy vs. Implicit Readability Adaptation (DLSU)"
+            ).classes("text-sm text-slate-500")
+
+        # Two role cards: Participant vs. Researcher / Admin
+        with ui.row().classes("w-full gap-5 items-stretch flex-col md:flex-row"):
+            # Participant Card
+            with ui.card().classes("flex-1 p-6 border border-slate-200 shadow-md rounded-xl bg-white justify-between gap-4"):
+                with ui.column().classes("w-full gap-2"):
+                    with ui.row().classes("items-center gap-2"):
+                        ui.icon("person", size="sm", color="primary")
+                        ui.label("Enter as Participant").classes("text-lg font-bold text-slate-800")
+                    ui.label(
+                        "Enter the Session Code given by the researcher to start your debugging session."
+                    ).classes("text-sm text-slate-600")
+
+                    code_in = ui.input(label="Session Code (e.g. a1b2c3d4e5)").classes("w-full mt-2").props("outlined dense")
+
+                    def enter_participant() -> None:
+                        sid = (code_in.value or "").strip()
+                        if not sid or MANAGER.get(sid) is None:
+                            ui.notify("Session code not found. Ask the researcher for your code.", type="negative")
+                            return
+                        app.storage.user["session_id"] = sid
+                        ui.navigate.to(f"/?sid={sid}")
+
+                    code_in.on("keydown.enter", lambda _: enter_participant())
+                    ui.button("Start Participant Session", on_click=enter_participant, color="primary").classes("w-full mt-1")
+
+                if resumable is not None:
+                    with ui.row().classes("w-full items-center justify-between bg-blue-50 border border-blue-200 rounded-lg p-2.5"):
+                        ui.label(f"Active session: {resumable.participant_id}").classes("text-xs font-mono text-blue-900")
+                        ui.button(
+                            "Resume →",
+                            on_click=lambda s=resumable.session_id: ui.navigate.to(f"/?sid={s}"),
+                            color="primary",
+                        ).props("flat dense size=sm")
+
+            # Researcher / Admin Card
+            with ui.card().classes("flex-1 p-6 border border-slate-200 shadow-md rounded-xl bg-white justify-between gap-4"):
+                with ui.column().classes("w-full gap-2"):
+                    with ui.row().classes("items-center gap-2"):
+                        ui.icon("admin_panel_settings", size="sm", color="secondary")
+                        ui.label("Enter as Researcher / Admin").classes("text-lg font-bold text-slate-800")
+                    ui.label(
+                        "Create counterbalanced participant sessions, monitor progress, export CSVs for analysis, or clear test logs."
+                    ).classes("text-sm text-slate-600 leading-relaxed")
+
+                ui.button(
+                    "Open Researcher Console",
+                    on_click=lambda: ui.navigate.to("/admin"),
+                    color="secondary",
+                ).props("icon=login").classes("w-full")
+
+        # Secondary Demo / Sandbox launcher (never auto-created on '/')
+        with ui.row().classes("w-full items-center justify-center gap-3 text-xs text-slate-500 mt-1"):
+            ui.label("Testing or presenting?")
+            ui.link("Open Live Demo / Direct Workspace →", "/?demo=1").classes(
+                "text-indigo-600 hover:text-indigo-800 font-semibold no-underline"
+            )
 
 
 def _render_block_break(session: SessionState, refresh) -> None:
@@ -348,7 +423,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                         else:
                             ui.label(f"✗ {name}").classes("text-[11px] font-mono px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200")
 
-            # Implicit Readability Adaptation (Severity >= 2): plain-language error + character diff
+            # Implicit Readability Adaptation (Severity >= 2): plain-language error + diff (+ logic clue at Sev 3)
             show_simplified = (
                 cond == "implicit"
                 and session.active_adaptation_level >= 2
@@ -360,6 +435,8 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                 with ui.column().classes("w-full bg-blue-50 border border-blue-200 rounded-lg p-3 gap-2 mb-2"):
                     line_tag = f"Line {exp.target_line}: " if exp.target_line else ""
                     ui.label(f"{line_tag}{exp.plain}").classes("text-sm font-medium text-blue-950")
+                    if session.active_adaptation_level >= 3 and outcome == "mismatch" and task.hint:
+                        ui.label(f"Hint: {task.hint}").classes("text-xs font-medium text-indigo-900 bg-indigo-100/80 px-2.5 py-1.5 rounded")
                     failed = res.get("failed_test") or {}
                     if outcome == "mismatch" and failed.get("visible") and failed.get("expected") is not None:
                         ui.html(build_diff_html(failed["expected"], failed.get("actual", "")), sanitize=False).classes("w-full")
@@ -491,7 +568,7 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         if not decision.should_intervene:
             return
 
-        outcome = compute_adaptation(session, decision, run_result, explanation)
+        outcome = compute_adaptation(session, decision, run_result, explanation, task_hint=task.hint)
         now = time.monotonic()
         session.last_intervention_mono = now
         refs["awaiting_recovery"] = True
@@ -528,7 +605,9 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
             session.active_adaptation_level = outcome.adaptation_level
             session.active_highlight_line = outcome.target_line
             session.last_intervention_id = f"implicit:L{outcome.adaptation_level}"
-            marker_text = explanation.plain if (explanation and outcome.adaptation_level >= 2) else None
+            marker_text = outcome.clue_text if outcome.adaptation_level >= 3 else (
+                explanation.plain if (explanation and outcome.adaptation_level >= 2) else None
+            )
             if refs["editor"] is not None:
                 refs["editor"].apply_adaptation(outcome.adaptation_level, outcome.target_line, marker_text)
             apply_focus_mode_chrome(outcome.adaptation_level)
@@ -1117,24 +1196,17 @@ def workspace_page(sid: str | None = None, demo: int = 0) -> None:
     session: SessionState | None = None
     if demo == 1:
         app.storage.user.pop("session_id", None)
-    elif sid:
-        session = MANAGER.get(sid)
-        if session is not None:
-            app.storage.user["session_id"] = sid
-    else:
-        saved_sid = app.storage.user.get("session_id")
-        candidate = MANAGER.get(saved_sid)
-        if candidate is not None and not candidate.demo_mode and candidate.stage != "debrief":
-            session = candidate
-        elif saved_sid:
-            app.storage.user.pop("session_id", None)
-
-    if session is None:
         ws_sid = app.storage.user.get("workspace_sid")
         session = MANAGER.get(ws_sid)
         if session is None or not session.demo_mode:
             session = MANAGER.create_session("WORKSPACE", demo_mode=True, use_vision=False, use_audio=False)
             app.storage.user["workspace_sid"] = session.session_id
+    elif sid:
+        session = MANAGER.get(sid)
+        if session is not None:
+            app.storage.user["session_id"] = sid
+        else:
+            ui.notify("Session code not found or has ended.", type="warning")
 
     active_timers: list = []
 
@@ -1155,7 +1227,9 @@ def workspace_page(sid: str | None = None, demo: int = 0) -> None:
         cancel_timers()
         stage_host.clear()
         with stage_host:
-            if session.stage in ("practice", "task"):
+            if session is None:
+                _render_dashboard()
+            elif session.stage in ("practice", "task"):
                 _render_workspace(session, refresh, active_timers)
             elif session.stage == "block_break":
                 _render_block_break(session, refresh)
@@ -1190,6 +1264,7 @@ def admin_page() -> None:
                             ui.notify("Incorrect access key.", type="negative")
 
                     ui.button("Unlock", on_click=unlock, color="primary").classes("w-full mt-3")
+                    ui.link("← Back to Dashboard", "/").classes("block text-center text-xs text-slate-500 mt-3 no-underline hover:text-slate-800")
                 return
 
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
@@ -1197,7 +1272,8 @@ def admin_page() -> None:
                     ui.label("EMPATHY Researcher Console").classes("text-2xl font-bold text-slate-800")
                     ui.label(f"Config hash: {CONFIG_HASH}  ·  Git: {GIT_COMMIT}").classes("text-xs font-mono text-slate-500")
                 with ui.row().classes("gap-2"):
-                    ui.button("Open Direct Workspace", on_click=lambda: ui.navigate.to("/?demo=1"), color="secondary").props("outline")
+                    ui.button("Dashboard", on_click=lambda: ui.navigate.to("/")).props("flat color=grey")
+                    ui.button("Open Live Demo", on_click=lambda: ui.navigate.to("/?demo=1"), color="secondary").props("outline")
                     ui.button("Lock", on_click=lambda: (app.storage.user.pop("admin_ok", None), render_admin())).props("flat color=grey")
 
             # Create blinded participant session
@@ -1209,12 +1285,22 @@ def admin_page() -> None:
                 ).classes("text-xs text-slate-500")
 
                 with ui.row().classes("w-full items-end gap-3 flex-wrap"):
-                    pid_in = ui.input("Participant ID (e.g. P001)").classes("w-48").props("outlined dense")
+                    pid_in = ui.input("Participant ID (e.g. P001)").classes("w-44").props("outlined dense")
                     exp_sel = ui.select(
                         {"novice": "Novice", "intermediate": "Intermediate"},
                         value="novice",
                         label="Expertise Group",
-                    ).classes("w-44").props("outlined dense")
+                    ).classes("w-40").props("outlined dense")
+                    order_sel = ui.select(
+                        {
+                            "auto": "Auto (Counterbalanced)",
+                            "verbal_first": "Test: Verbal Sympathy first",
+                            "implicit_first": "Test: Implicit first",
+                            "control_first": "Test: Control first",
+                        },
+                        value="auto",
+                        label="Condition Order",
+                    ).classes("w-60").props("outlined dense")
                     cam_cb = ui.checkbox("Enable Vision (Webcam)", value=False)
                     mic_cb = ui.checkbox("Enable Audio (RMS only)", value=False)
                     show_sens_cb = ui.checkbox("Show Sensors card", value=False)
@@ -1227,6 +1313,11 @@ def admin_page() -> None:
                     if not pid:
                         ui.notify("Please enter a Participant ID.", type="warning")
                         return
+                    override_map = {
+                        "verbal_first": ["verbal", "implicit", "control"],
+                        "implicit_first": ["implicit", "verbal", "control"],
+                        "control_first": ["control", "verbal", "implicit"],
+                    }
                     sess = MANAGER.create_session(
                         pid,
                         expertise_group=str(exp_sel.value),
@@ -1235,6 +1326,7 @@ def admin_page() -> None:
                         use_audio=bool(mic_cb.value),
                         show_sensors_panel=bool(show_sens_cb.value),
                         skip_practice=bool(skip_prac_cb.value),
+                        condition_order_override=override_map.get(str(order_sel.value)),
                     )
                     created_box.clear()
                     with created_box:

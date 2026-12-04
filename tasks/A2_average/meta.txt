@@ -3,3 +3,4 @@ title=Average of N Numbers
 set=A
 focus_line=14
 bug_types=undeclared_identifier,integer_division
+hint=Dividing two ints in C drops the decimal part unless one value is cast to float or double.

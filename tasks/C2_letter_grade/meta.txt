@@ -3,3 +3,4 @@ title=Letter Grade
 set=C
 focus_line=13
 bug_types=undeclared_identifier,missing_break
+hint=Check whether every case in the switch statement has a break so it does not fall through to the next grade.

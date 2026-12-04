@@ -22,9 +22,12 @@ DEFAULT_BEHAVIOR_CONFIG = {
     "idle_post_run_grace_sec": 15.0,
     "gaze_away_trigger_sec": 5.0,
     "enable_facial_trigger": True,
-    "facial_cooldown_sec": 18.0,
+    "facial_cooldown_sec": 15.0,
     "enable_vocal_trigger": True,
-    "vocal_cooldown_sec": 18.0,
+    "vocal_cooldown_sec": 12.0,
+    "enable_gaze_trigger": True,
+    "gaze_distracted_sec": 6.0,
+    "gaze_cooldown_sec": 22.0,
     "scheduler": {
         "cooldown_sec": 3.0,
         "max_interventions_per_task": 99,
@@ -137,6 +140,7 @@ class BehaviorMonitor:
         self.active_severity: int = 0
         self._last_facial_at: float = -1e9
         self._last_vocal_at: float = -1e9
+        self._last_gaze_at: float = -1e9
         self._seen_vocal_bursts: int = 0
 
     def set_muted(self, muted: bool) -> None:
@@ -311,14 +315,13 @@ class BehaviorMonitor:
 
         streak_th = int(self.cfg["fail_streak_threshold"])
         if self.fail_streak >= streak_th:
-            if self.fail_streak >= 3 or (self.same_error_streak >= 3) or (
+            if self.fail_streak >= 3 or self.same_error_streak >= 3 or (
                 self.rolling_eq >= float(self.cfg["eq_high_threshold"]) and self.fail_streak >= 3
             ):
-                severity = 3
-            elif self.fail_streak >= 2:
-                severity = 2
-            else:
-                severity = 1
+                return self._schedule("heavy_fail_streak", 3, self.last_target_line, now)
+            if self.same_error_streak == 2 and self.fail_streak >= 2:
+                return self._schedule("same_error_stuck", 2, self.last_target_line, now)
+            severity = 2 if self.fail_streak >= 2 else 1
             return self._schedule("fail_streak", severity, self.last_target_line, now)
 
         return StruggleDecision(detected=False, signals=self._signals(now))
@@ -357,20 +360,20 @@ class BehaviorMonitor:
     def check_multimodal_frustration(
         self, now: float, vision_snapshot=None, audio_snapshot=None
     ) -> StruggleDecision:
-        """Detect sustained facial frustration (AU4 browDown) or vocal sigh/outburst bursts."""
+        """Detect sustained facial frustration (AU4), vocal sighs/exclamations, or extended gaze-away."""
         # 1. Facial frustration (sustained brow furrowing while looking at screen)
         if (
             self.cfg.get("enable_facial_trigger", True)
             and vision_snapshot is not None
             and getattr(vision_snapshot, "camera_ok", False)
             and getattr(vision_snapshot, "facial_frustrated", False)
-            and (now - self._last_facial_at) >= float(self.cfg.get("facial_cooldown_sec", 18.0))
+            and (now - self._last_facial_at) >= float(self.cfg.get("facial_cooldown_sec", 15.0))
         ):
             self._last_facial_at = now
             severity = 2 if (self.fail_streak >= 1 or self.rolling_eq >= float(self.cfg["eq_high_threshold"])) else 1
             return self._schedule("facial_frustration", severity, self.last_target_line, now, vision_snapshot=vision_snapshot)
 
-        # 2. Vocal frustration (adaptive-noise sigh / stress burst)
+        # 2. Vocal frustration (separate breathy sigh vs. loud exclamation)
         if (
             self.cfg.get("enable_vocal_trigger", True)
             and audio_snapshot is not None
@@ -379,10 +382,33 @@ class BehaviorMonitor:
             bursts = int(getattr(audio_snapshot, "vocal_burst_count", 0) or 0)
             if bursts > self._seen_vocal_bursts:
                 self._seen_vocal_bursts = bursts
-                if (now - self._last_vocal_at) >= float(self.cfg.get("vocal_cooldown_sec", 18.0)):
+                if (now - self._last_vocal_at) >= float(self.cfg.get("vocal_cooldown_sec", 12.0)):
                     self._last_vocal_at = now
-                    severity = 2 if (self.fail_streak >= 1 or self.rolling_eq >= float(self.cfg["eq_high_threshold"])) else 1
-                    return self._schedule("vocal_frustration", severity, self.last_target_line, now, vision_snapshot=vision_snapshot)
+                    kind = str(getattr(audio_snapshot, "last_burst_kind", "") or "").lower()
+                    if kind == "sigh":
+                        trig = "vocal_sigh"
+                    elif kind == "exclamation":
+                        trig = "vocal_exclamation"
+                    else:
+                        trig = "vocal_frustration"
+                    severity = 2 if (self.fail_streak >= 1 or kind == "exclamation") else 1
+                    return self._schedule(trig, severity, self.last_target_line, now, vision_snapshot=vision_snapshot)
+
+        # 3. Extended gaze away from screen (>= 6s continuous)
+        if (
+            self.cfg.get("enable_gaze_trigger", True)
+            and vision_snapshot is not None
+            and getattr(vision_snapshot, "camera_ok", False)
+            and getattr(vision_snapshot, "looking_at_screen", None) is False
+        ):
+            away = float(getattr(vision_snapshot, "current_gaze_away_sec", 0.0) or 0.0)
+            if (
+                away >= float(self.cfg.get("gaze_distracted_sec", 6.0))
+                and (now - self._last_gaze_at) >= float(self.cfg.get("gaze_cooldown_sec", 22.0))
+            ):
+                self._last_gaze_at = now
+                severity = 2 if self.fail_streak >= 2 else 1
+                return self._schedule("gaze_distracted", severity, self.last_target_line, now, vision_snapshot=vision_snapshot)
 
         return StruggleDecision(detected=False, signals=self._signals(now, vision_snapshot))
 

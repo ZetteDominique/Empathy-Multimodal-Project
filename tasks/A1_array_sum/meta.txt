@@ -3,3 +3,4 @@ title=Array Sum
 set=A
 focus_line=13
 bug_types=missing_semicolon,off_by_one
+hint=Remember C array indices start at 0 and stop at n - 1.

@@ -3,3 +3,4 @@ title=Find the Maximum
 set=B
 focus_line=5
 bug_types=undeclared_identifier,wrong_initialization
+hint=Think about what happens when all input numbers are negative if max starts at 0.

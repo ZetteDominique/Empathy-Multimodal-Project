@@ -24,7 +24,24 @@ class AdaptationOutcome:
     target_line: int | None
     message_id: str | None = None
     message_text: str | None = None
+    clue_text: str = ""
     adaptation_level: int = 0
+
+
+def build_concrete_clue(
+    run_result: dict | None,
+    explanation: Explanation | None,
+    task_hint: str = "",
+) -> str:
+    """Return a concrete, non-spoiling plain-language clue (matched across all 3 conditions)."""
+    if run_result and run_result.get("outcome") in ("compile_error", "runtime_error", "timeout"):
+        if explanation and explanation.plain:
+            return explanation.plain
+    if task_hint.strip():
+        return task_hint.strip()
+    if explanation and explanation.plain:
+        return explanation.plain
+    return "Compare your program's output carefully with the expected sample output."
 
 
 def short_factual_reason(run_result: dict | None) -> str:
@@ -87,16 +104,18 @@ def compute_adaptation(
     decision: StruggleDecision,
     run_result: dict | None,
     explanation: Explanation | None,
+    task_hint: str = "",
 ) -> AdaptationOutcome:
     """Map a scheduled StruggleDecision to a condition-appropriate intervention."""
     cond = session.active_condition
     target_line = decision.target_line
     if target_line is None and explanation is not None:
         target_line = explanation.target_line
+    clue = build_concrete_clue(run_result, explanation, task_hint=task_hint)
 
     if cond in ("control", "verbal"):
         reason = short_factual_reason(run_result)
-        msg_id, text = session.pick_message(cond, decision.trigger, reason, target_line)
+        msg_id, text = session.pick_message(cond, decision.trigger, reason, target_line, clue=clue)
         return AdaptationOutcome(
             condition=cond,
             trigger=decision.trigger,
@@ -104,12 +123,12 @@ def compute_adaptation(
             target_line=target_line,
             message_id=msg_id,
             message_text=text,
+            clue_text=clue,
             adaptation_level=0,
         )
 
     if cond == "implicit":
         level = max(1, min(3, decision.severity))
-        # Escalate smoothly rather than dropping back down mid-struggle
         level = max(level, session.active_adaptation_level)
         return AdaptationOutcome(
             condition=cond,
@@ -118,7 +137,8 @@ def compute_adaptation(
             target_line=target_line,
             message_id=None,
             message_text=None,
+            clue_text=clue,
             adaptation_level=level,
         )
 
-    return AdaptationOutcome(cond, decision.trigger, decision.severity, target_line)
+    return AdaptationOutcome(cond, decision.trigger, decision.severity, target_line, clue_text=clue)
