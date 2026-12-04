@@ -110,6 +110,43 @@ def _sync_hardware(session: SessionState) -> None:
 # Blinded Study Checkpoints (External Google Forms — no in-app surveys)
 # ---------------------------------------------------------------------------
 
+def _open_switch_session_dialog(current_session: SessionState | None) -> None:
+    """Allow switching to another session code or returning to the Direct / Demo Workspace."""
+    with ui.dialog() as dlg, ui.card().classes("p-5 w-full max-w-md gap-3"):
+        ui.label("Switch Session").classes("text-lg font-bold text-slate-800")
+        if current_session is not None:
+            mode_txt = "Direct / Demo Workspace" if current_session.demo_mode else f"Participant {current_session.participant_id}"
+            ui.label(f"Current: {mode_txt} ({current_session.session_id})").classes("text-xs font-mono text-slate-500")
+
+        code_in = ui.input("Enter Session Code (from /admin)").classes("w-full").props("outlined dense")
+
+        def join_code() -> None:
+            sid = (code_in.value or "").strip()
+            if not sid or MANAGER.get(sid) is None:
+                ui.notify("Session code not found. Create one in /admin first.", type="negative")
+                return
+            _tts_stop()
+            app.storage.user["session_id"] = sid
+            dlg.close()
+            ui.navigate.to(f"/?sid={sid}")
+
+        def go_direct() -> None:
+            _tts_stop()
+            app.storage.user.pop("session_id", None)
+            dlg.close()
+            ui.navigate.to("/?demo=1")
+
+        with ui.row().classes("w-full justify-between items-center gap-2 mt-1 flex-wrap"):
+            ui.button("Join Session Code", on_click=join_code, color="primary").props("dense")
+            ui.button("Direct / Demo Workspace", on_click=go_direct, color="secondary").props("outline dense")
+
+        ui.separator().classes("my-1")
+        with ui.row().classes("w-full justify-between items-center text-xs"):
+            ui.link("Open Researcher Console (/admin)", "/admin").classes("text-indigo-600 underline")
+            ui.button("Close", on_click=dlg.close).props("flat dense size=sm color=grey")
+    dlg.open()
+
+
 def _render_block_break(session: SessionState, refresh) -> None:
     _tts_stop()
     block_num = session.block_idx + 1
@@ -146,7 +183,9 @@ def _render_block_break(session: SessionState, refresh) -> None:
             refresh()
 
         btn_label = "Finish Study & View Debrief →" if is_last else f"I Submitted the Form — Start Block {block_num + 1} →"
-        ui.button(btn_label, on_click=proceed, color="primary").classes("mt-2")
+        with ui.row().classes("w-full items-center justify-between mt-2 flex-wrap gap-2"):
+            ui.button(btn_label, on_click=proceed, color="primary")
+            ui.button("Switch Session", on_click=lambda: _open_switch_session_dialog(session)).props("flat dense size=sm color=grey")
 
 
 def _render_debrief(session: SessionState) -> None:
@@ -178,6 +217,10 @@ def _render_debrief(session: SessionState) -> None:
             "Your behavioral telemetry is saved under your pseudonymous Participant ID only. "
             "No camera video or microphone audio was recorded."
         ).classes("text-xs text-slate-500 mt-2")
+
+        with ui.row().classes("w-full justify-between items-center mt-2 flex-wrap gap-2"):
+            ui.button("Switch Session", on_click=lambda: _open_switch_session_dialog(session)).props("outline size=sm")
+            ui.link("Researcher Console (/admin)", "/admin").classes("text-xs text-indigo-600 underline")
 
 
 # ---------------------------------------------------------------------------
@@ -633,6 +676,9 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     ).props("flat dense size=sm color=white").classes("text-xs bg-slate-800 px-2.5 rounded")
 
                 if session.demo_mode:
+                    ui.button("Switch Session", on_click=lambda: _open_switch_session_dialog(session)).props(
+                        "flat dense size=sm color=grey-4"
+                    ).classes("text-xs")
                     ui.link("Researcher Admin", "/admin").classes(
                         "text-xs text-slate-300 hover:text-white uppercase tracking-wider no-underline"
                     )
@@ -655,6 +701,10 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
 
                     skip_btn = ui.button("Skip Task", on_click=confirm_skip).props("flat dense size=sm color=grey-4").classes("text-xs")
                     refs["focus_chrome"].append(skip_btn)
+                    switch_btn = ui.button("Switch Session", on_click=lambda: _open_switch_session_dialog(session)).props(
+                        "flat dense size=sm color=grey-4"
+                    ).classes("text-xs")
+                    refs["focus_chrome"].append(switch_btn)
 
         # Focus-mode exit banner (only visible in Implicit Severity 3)
         focus_banner = ui.row().classes(
@@ -1061,15 +1111,19 @@ def workspace_page(sid: str | None = None, demo: int = 0) -> None:
     register_monaco_assets()
 
     session: SessionState | None = None
-    if sid:
+    if demo == 1:
+        app.storage.user.pop("session_id", None)
+    elif sid:
         session = MANAGER.get(sid)
         if session is not None:
             app.storage.user["session_id"] = sid
-    elif demo == 0:
+    else:
         saved_sid = app.storage.user.get("session_id")
         candidate = MANAGER.get(saved_sid)
         if candidate is not None and not candidate.demo_mode and candidate.stage != "debrief":
             session = candidate
+        elif saved_sid:
+            app.storage.user.pop("session_id", None)
 
     if session is None:
         ws_sid = app.storage.user.get("workspace_sid")
@@ -1222,7 +1276,32 @@ def admin_page() -> None:
                                     sess.log("session_paused" if sess.paused else "session_resumed")
                                     render_sessions_table()
 
+                                def confirm_delete(sess=s) -> None:
+                                    with ui.dialog() as dlg, ui.card().classes("p-5 max-w-md gap-3"):
+                                        ui.label(f"Remove session {sess.participant_id} ({sess.session_id})?").classes("text-base font-bold text-slate-800")
+                                        ui.label("Choose whether to keep the saved JSONL telemetry file or delete it as well.").classes("text-sm text-slate-600")
+                                        with ui.row().classes("w-full justify-end gap-2 mt-2 flex-wrap"):
+                                            ui.button("Cancel", on_click=dlg.close).props("flat size=sm")
+
+                                            def do_rm(del_log: bool) -> None:
+                                                MANAGER.delete_session(sess.session_id, delete_log=del_log)
+                                                if app.storage.user.get("session_id") == sess.session_id:
+                                                    app.storage.user.pop("session_id", None)
+                                                if app.storage.user.get("workspace_sid") == sess.session_id:
+                                                    app.storage.user.pop("workspace_sid", None)
+                                                dlg.close()
+                                                ui.notify(
+                                                    "Session & log deleted." if del_log else "Session removed (log file kept).",
+                                                    type="info",
+                                                )
+                                                render_sessions_table()
+
+                                            ui.button("Remove (Keep Log)", on_click=lambda: do_rm(False), color="warning").props("outline size=sm")
+                                            ui.button("Delete + Log", on_click=lambda: do_rm(True), color="negative").props("size=sm")
+                                    dlg.open()
+
                                 ui.button("Resume" if s.paused else "Pause", on_click=toggle_pause).props("dense outline size=xs")
+                                ui.button("Delete", on_click=confirm_delete, color="negative").props("dense flat size=xs")
 
             render_sessions_table()
 

@@ -502,3 +502,17 @@ class SessionManager:
         if not session_id:
             return None
         return self.sessions.get(session_id)
+
+    def delete_session(self, session_id: str, delete_log: bool = False) -> bool:
+        sess = self.sessions.pop(session_id, None)
+        if sess is None:
+            return False
+        if delete_log:
+            try:
+                if sess.log_path.exists():
+                    sess.log_path.unlink()
+            except OSError:
+                pass
+        else:
+            sess.log("session_removed_by_admin")
+        return True

@@ -9,6 +9,7 @@ from modalities.tts_engine import FEMALE_VOICES, cache_path_for
 from modalities.vision_tracker import VisionTracker, compute_head_pose_ratios, is_looking_at_screen
 from study.session import (
     AssignmentCounter,
+    SessionManager,
     SessionState,
     compute_schedule,
     format_google_form_url,
@@ -209,3 +210,23 @@ def test_wide_google_forms_csv_auto_unpivot(tmp_path: Path) -> None:
     b3 = merged[merged["block"] == 3].iloc[0]
     assert b2["intrusiveness_mean"] == 6.5 and b2["mc_verbal"] == 7.0 and b2["preference_rank"] == 3
     assert b3["intrusiveness_mean"] == 1.0 and b3["mc_implicit"] == 7.0 and b3["preference_rank"] == 1
+
+
+def test_session_manager_delete_session(tmp_path: Path) -> None:
+    cfg, cfg_hash = load_config()
+    mgr = SessionManager(cfg, cfg_hash, "abc")
+    mgr.counter = AssignmentCounter(tmp_path / "assignments.json")
+
+    s_keep = mgr.create_session("P_KEEP", expertise_group="novice")
+    s_keep.log_path = tmp_path / "keep.jsonl"
+    s_keep.log("ping")
+    assert mgr.delete_session(s_keep.session_id, delete_log=False) is True
+    assert mgr.get(s_keep.session_id) is None
+    assert s_keep.log_path.exists()
+
+    s_wipe = mgr.create_session("P_WIPE", expertise_group="novice")
+    s_wipe.log_path = tmp_path / "wipe.jsonl"
+    s_wipe.log("ping")
+    assert mgr.delete_session(s_wipe.session_id, delete_log=True) is True
+    assert mgr.get(s_wipe.session_id) is None
+    assert not s_wipe.log_path.exists()
