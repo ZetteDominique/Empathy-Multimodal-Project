@@ -141,9 +141,11 @@ class SessionState:
     task_in_block: int = 0                   # 0 or 1 within a block
     trial_index: int = 0                     # 0 = practice, 1..6 = study
 
-    # Opt-in multimodal sensors & neural TTS voice
-    use_vision: bool = False
-    use_audio: bool = False
+    # Auto-on multimodal sensors (participant can toggle off anytime) & neural TTS voice
+    use_vision: bool = True
+    use_audio: bool = True
+    client_vision: object | None = None
+    client_audio: object | None = None
     tts_enabled: bool = True                 # Natural neural female voice in Verbal Sympathy mode
     tts_voice: str = "en-US-AvaNeural"
 
@@ -511,8 +513,8 @@ class SessionManager:
         participant_id: str,
         expertise_group: str = "novice",
         demo_mode: bool = False,
-        use_vision: bool = False,
-        use_audio: bool = False,
+        use_vision: bool = True,
+        use_audio: bool = True,
         show_sensors_panel: bool | None = None,
         skip_practice: bool = False,
         condition_order_override: list[str] | None = None,

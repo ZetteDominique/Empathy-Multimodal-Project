@@ -1,0 +1,12 @@
+.venv/
+.git/
+.pytest_cache/
+.nicegui/
+__pycache__/
+*.pyc
+data/raw/
+data/processed/
+data/assignments.json
+static/tts_cache/
+tests/
+repomix-output*.xml

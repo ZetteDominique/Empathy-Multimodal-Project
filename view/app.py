@@ -12,10 +12,10 @@ from analysis.analyze import build_tables, load_jsonl_files
 from c_core.c_runner import compile_and_test
 from c_core.gcc_explainer import explain_result
 from c_core.tasks import TASKS
-from modalities.audio_tracker import AudioTracker
+from modalities.audio_tracker import AudioSnapshot, AudioTracker
 from modalities.behavior import StruggleDecision
 from modalities.tts_engine import FEMALE_VOICES, synthesize_to_url
-from modalities.vision_tracker import VisionTracker
+from modalities.vision_tracker import VisionSnapshot, VisionTracker
 from study.session import (
     CONDITION_DEBRIEF_LABELS,
     RAW_DIR,
@@ -65,16 +65,91 @@ def _format_mmss(sec: int) -> str:
     return f"{m:02d}:{s:02d}"
 
 
+def _vision_snap_from_dict(d: dict | None) -> VisionSnapshot | None:
+    if not isinstance(d, dict):
+        return None
+    return VisionSnapshot(
+        camera_ok=bool(d.get("camera_ok", False)),
+        model_loaded=bool(d.get("model_loaded", False)),
+        face_detected=d.get("face_detected"),
+        looking_at_screen=d.get("looking_at_screen"),
+        head_yaw=d.get("head_yaw"),
+        head_pitch=d.get("head_pitch"),
+        gaze_away_sec=d.get("gaze_away_sec"),
+        current_gaze_away_sec=d.get("current_gaze_away_sec"),
+        longest_gaze_away_sec=d.get("longest_gaze_away_sec"),
+        gaze_away_streak_count=d.get("gaze_away_streak_count"),
+        brow_down_score=d.get("brow_down_score"),
+        mouth_press_score=d.get("mouth_press_score"),
+        facial_frustration_sec=float(d.get("facial_frustration_sec") or 0.0),
+        facial_frustrated=bool(d.get("facial_frustrated", False)),
+        calibrated=bool(d.get("calibrated", False)),
+        updated_at=time.monotonic(),
+        error=str(d.get("error") or ""),
+    )
+
+
+def _audio_snap_from_dict(d: dict | None) -> AudioSnapshot | None:
+    if not isinstance(d, dict):
+        return None
+    return AudioSnapshot(
+        mic_ok=bool(d.get("mic_ok", False)),
+        speaking=bool(d.get("speaking", False)),
+        rms_level=float(d.get("rms_level") or 0.0),
+        peak_level=float(d.get("peak_level") or 0.0),
+        noise_floor_rms=float(d.get("noise_floor_rms") or 0.002),
+        zcr=float(d.get("zcr") or 0.0),
+        speech_sec=float(d.get("speech_sec") or 0.0),
+        silence_sec=float(d.get("silence_sec") or 0.0),
+        vocal_frustration_burst=bool(d.get("vocal_frustration_burst", False)),
+        last_burst_kind=str(d.get("last_burst_kind") or ""),
+        vocal_burst_count=int(d.get("vocal_burst_count") or 0),
+        updated_at=time.monotonic(),
+        error=str(d.get("error") or ""),
+    )
+
+
 def _vision_snap_for(session: SessionState):
-    return VISION_TRACKER.get_snapshot() if session.use_vision else None
+    if not session.use_vision:
+        return None
+    if isinstance(session.client_vision, VisionSnapshot):
+        return session.client_vision
+    return VisionSnapshot(error="Starting browser camera...")
 
 
 def _audio_snap_for(session: SessionState):
-    return AUDIO_TRACKER.get_snapshot() if session.use_audio else None
+    if not session.use_audio:
+        return None
+    if isinstance(session.client_audio, AudioSnapshot):
+        return session.client_audio
+    return AudioSnapshot(error="Starting browser mic...")
 
 
 def _tts_stop() -> None:
     ui.run_javascript("window.EmpathyTTS && window.EmpathyTTS.stop();")
+
+
+def _sensors_stop_all() -> None:
+    ui.run_javascript("window.EmpathySensors && window.EmpathySensors.stopAll();")
+
+
+def _sensor_js_configs() -> tuple[dict, dict]:
+    v_cfg = {
+        "pollIntervalMs": int(round(float(vision_cfg.get("poll_interval_sec", 0.25)) * 1000)),
+        "minAwayStreakSec": float(vision_cfg.get("min_away_streak_sec", 1.5)),
+        "browFrustrationThreshold": float(vision_cfg.get("brow_frustration_threshold", 0.42)),
+        "browFrustrationSec": float(vision_cfg.get("brow_frustration_sec", 2.5)),
+    }
+    a_cfg = {
+        "blockDurationMs": int(round(float(audio_cfg.get("block_duration_sec", 0.12)) * 1000)),
+        "speechRmsThreshold": float(audio_cfg.get("speech_rms_threshold", 0.006)),
+        "burstRatio": float(audio_cfg.get("burst_ratio", 8.0)),
+        "exclamationRmsMin": float(audio_cfg.get("exclamation_rms_min", 0.032)),
+        "sighRmsMin": float(audio_cfg.get("sigh_rms_min", 0.0045)),
+        "sighRmsMax": float(audio_cfg.get("sigh_rms_max", 0.025)),
+        "sighZcrMin": float(audio_cfg.get("sigh_zcr_min", 0.14)),
+    }
+    return v_cfg, a_cfg
 
 
 def _schedule_female_voice(
@@ -154,6 +229,7 @@ def _open_switch_session_dialog(current_session: SessionState | None) -> None:
 
 def _render_dashboard() -> None:
     """Landing dashboard on '/': choose Participant, Researcher / Admin, or Live Demo."""
+    _sensors_stop_all()
     saved_sid = app.storage.user.get("session_id")
     resumable = MANAGER.get(saved_sid)
     if resumable is not None and (resumable.demo_mode or resumable.stage == "debrief"):
@@ -253,10 +329,9 @@ def _render_block_break(session: SessionState, refresh) -> None:
             )
 
         def proceed() -> None:
-            if session.use_vision:
-                VISION_TRACKER.reset(reset_calibration=False)
-            if session.use_audio:
-                AUDIO_TRACKER.reset()
+            session.client_vision = None
+            session.client_audio = None
+            ui.run_javascript("window.EmpathySensors && window.EmpathySensors.resetTask();")
             session.continue_after_block_break(_vision_snap_for(session), _audio_snap_for(session))
             refresh()
 
@@ -268,6 +343,7 @@ def _render_block_break(session: SessionState, refresh) -> None:
 
 def _render_debrief(session: SessionState) -> None:
     _tts_stop()
+    _sensors_stop_all()
     final_url = format_google_form_url(CFG, "final_survey_url", session.participant_id, block=3)
 
     with ui.card().classes("w-full max-w-2xl my-10 p-6 border border-slate-200 shadow-md rounded-xl bg-white gap-4"):
@@ -306,17 +382,14 @@ def _render_debrief(session: SessionState) -> None:
 # ---------------------------------------------------------------------------
 
 def _render_workspace(session: SessionState, refresh, timers: list) -> None:
-    _sync_hardware(session)
     was_started = session.task_logged_start
     session.start_current_task(force=False)
     if not was_started:
-        # Reset per-task sensor accumulators on fresh task entry so gaze/speech metrics are per-task
-        if session.use_vision:
-            VISION_TRACKER.reset(reset_calibration=False)
-        if session.use_audio:
-            AUDIO_TRACKER.reset()
-    if session.use_audio:
-        session.behavior._seen_vocal_bursts = int(AUDIO_TRACKER.get_snapshot().vocal_burst_count or 0)
+        session.client_vision = None
+        session.client_audio = None
+        session.behavior._seen_vocal_bursts = 0
+    elif isinstance(session.client_audio, AudioSnapshot):
+        session.behavior._seen_vocal_bursts = int(session.client_audio.vocal_burst_count or 0)
     task = session.current_task()
     if task is None:
         ui.label("No task configured.").classes("text-rose-600 p-6")
@@ -326,8 +399,41 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
     is_practice = (not session.demo_mode) and (session.stage == "practice" or session.block_idx < 0)
     assistant_name = CFG.get("app", {}).get("assistant_name", "Debbie")
     client_tag = f"ed_{session.session_id}_{int(time.time() * 1000) % 100000}"
+    sensor_evt = f"cs_{client_tag}"
     avatar_id = f"av_{client_tag}"
     page_client = ui.context.client
+
+    def on_client_sensors(e) -> None:
+        raw = e.args[0] if (isinstance(e.args, list) and e.args) else e.args
+        if not isinstance(raw, dict):
+            return
+        if session.use_vision and raw.get("vision") is not None:
+            session.client_vision = _vision_snap_from_dict(raw.get("vision"))
+        elif not session.use_vision:
+            session.client_vision = None
+        if session.use_audio and raw.get("audio") is not None:
+            session.client_audio = _audio_snap_from_dict(raw.get("audio"))
+        elif not session.use_audio:
+            session.client_audio = None
+
+    ui.on(sensor_evt, on_client_sensors)
+
+    v_js_cfg, a_js_cfg = _sensor_js_configs()
+
+    def _boot_client_sensors() -> None:
+        payload = json.dumps({
+            "eventName": sensor_evt,
+            "useVision": bool(session.use_vision),
+            "useAudio": bool(session.use_audio),
+            "visionCfg": v_js_cfg,
+            "audioCfg": a_js_cfg,
+        })
+        reset_call = "window.EmpathySensors.resetTask();" if not was_started else ""
+        page_client.run_javascript(
+            f"if (window.EmpathySensors) {{ window.EmpathySensors.configure({payload}); {reset_call} }}"
+        )
+
+    ui.timer(0.12, _boot_client_sensors, once=True)
 
     refs: dict = {
         "editor": None,
@@ -336,7 +442,10 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
         "output_box": None,
         "chat_box": None,
         "focus_banner": None,
+        "embed_banner": None,
         "struggle_lbl": None,
+        "cam_switch": None,
+        "mic_switch": None,
         "last_trigger_name": "none",
         "awaiting_recovery": False,
         "tts_mute_mic_until": 0.0,
@@ -772,11 +881,69 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     )
                     ui.label(stage_txt).classes("text-xs px-2.5 py-0.5 rounded-full bg-slate-700 text-slate-200")
 
-            with ui.row().classes("items-center gap-2.5"):
+            with ui.row().classes("items-center gap-2 flex-wrap"):
                 timer_lbl = ui.label(_format_mmss(session.seconds_remaining())).classes(
                     "text-xs font-mono font-semibold px-2.5 py-1 rounded bg-slate-800 text-slate-100"
                 )
                 timer_lbl.set_visibility(not session.demo_mode)
+
+                def _apply_vision_toggle(enabled: bool, sync_switch: bool = True) -> None:
+                    session.use_vision = bool(enabled)
+                    if not session.use_vision:
+                        session.client_vision = None
+                    page_client.run_javascript(
+                        f"window.EmpathySensors && window.EmpathySensors.setVision({json.dumps(session.use_vision)});"
+                    )
+                    cam_top_btn.set_text("Cam: On" if session.use_vision else "Cam: Off")
+                    cam_top_btn.classes(
+                        replace=(
+                            "text-xs px-2.5 rounded bg-emerald-700 text-white"
+                            if session.use_vision
+                            else "text-xs px-2.5 rounded bg-slate-800 text-slate-300"
+                        )
+                    )
+                    if sync_switch and refs["cam_switch"] is not None:
+                        refs["cam_switch"].set_value(session.use_vision)
+                    session.log("sensor_toggled", sensor="vision", enabled=session.use_vision)
+                    refresh_sensors_ui()
+
+                def _apply_audio_toggle(enabled: bool, sync_switch: bool = True) -> None:
+                    session.use_audio = bool(enabled)
+                    if not session.use_audio:
+                        session.client_audio = None
+                    page_client.run_javascript(
+                        f"window.EmpathySensors && window.EmpathySensors.setAudio({json.dumps(session.use_audio)});"
+                    )
+                    mic_top_btn.set_text("Mic: On" if session.use_audio else "Mic: Off")
+                    mic_top_btn.classes(
+                        replace=(
+                            "text-xs px-2.5 rounded bg-emerald-700 text-white"
+                            if session.use_audio
+                            else "text-xs px-2.5 rounded bg-slate-800 text-slate-300"
+                        )
+                    )
+                    if sync_switch and refs["mic_switch"] is not None:
+                        refs["mic_switch"].set_value(session.use_audio)
+                    session.log("sensor_toggled", sensor="audio", enabled=session.use_audio)
+                    refresh_sensors_ui()
+
+                cam_top_btn = ui.button(
+                    "Cam: On" if session.use_vision else "Cam: Off",
+                    on_click=lambda: _apply_vision_toggle(not session.use_vision),
+                ).props("flat dense size=sm icon=videocam").classes(
+                    "text-xs px-2.5 rounded bg-emerald-700 text-white"
+                    if session.use_vision
+                    else "text-xs px-2.5 rounded bg-slate-800 text-slate-300"
+                ).tooltip("Toggle webcam (processed locally in browser; never recorded)")
+
+                mic_top_btn = ui.button(
+                    "Mic: On" if session.use_audio else "Mic: Off",
+                    on_click=lambda: _apply_audio_toggle(not session.use_audio),
+                ).props("flat dense size=sm icon=mic").classes(
+                    "text-xs px-2.5 rounded bg-emerald-700 text-white"
+                    if session.use_audio
+                    else "text-xs px-2.5 rounded bg-slate-800 text-slate-300"
+                ).tooltip("Toggle microphone volume/sigh sensor (never recorded)")
 
                 if not is_practice:
                     def toggle_mute() -> None:
@@ -835,6 +1002,19 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                         "flat dense size=sm color=grey-4"
                     ).classes("text-xs")
                     refs["focus_chrome"].append(switch_btn)
+
+        # Embed permission banner (shown only if browser blocks cam/mic inside an external iframe)
+        embed_banner = ui.row().classes(
+            "w-full items-center justify-between px-4 py-1.5 bg-amber-50 border-b border-amber-200 text-xs text-amber-900"
+        )
+        embed_banner.set_visibility(False)
+        refs["embed_banner"] = embed_banner
+        with embed_banner:
+            ui.label("Camera/Mic permission was blocked inside this embedded frame. Open the direct app URL to enable sensors.")
+            ui.button(
+                "Open Direct URL ↗",
+                on_click=lambda: ui.run_javascript("window.open(window.location.href, '_blank');"),
+            ).props("flat dense size=xs color=warning")
 
         # Focus-mode exit banner (only visible in Implicit Severity 3)
         focus_banner = ui.row().classes(
@@ -1018,8 +1198,10 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                 ui.label("SENSORS").classes("text-xs font-bold uppercase tracking-wider text-slate-500")
                                 if session.demo_mode:
                                     def reset_sensors() -> None:
-                                        VISION_TRACKER.reset(reset_calibration=False)
-                                        AUDIO_TRACKER.reset()
+                                        session.client_vision = None
+                                        session.client_audio = None
+                                        session.behavior._seen_vocal_bursts = 0
+                                        page_client.run_javascript("window.EmpathySensors && window.EmpathySensors.resetTask();")
                                     ui.button("Reset", on_click=reset_sensors).props("flat dense size=xs color=grey")
 
                             # VISION section + 1-click 3s Gaze Calibration
@@ -1033,12 +1215,19 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                             if not session.use_vision:
                                                 ui.notify("Turn on Cam first to calibrate gaze.", type="warning")
                                                 return
-                                            VISION_TRACKER.begin_calibration()
+                                            page_client.run_javascript("window.EmpathySensors && window.EmpathySensors.beginCalibration();")
                                             cal_btn.set_text("Look at screen...")
                                             cal_btn.disable()
 
-                                            def finish_calib() -> None:
-                                                ok = VISION_TRACKER.finish_calibration()
+                                            async def finish_calib() -> None:
+                                                ok = False
+                                                try:
+                                                    ok = bool(await page_client.run_javascript(
+                                                        "window.EmpathySensors ? window.EmpathySensors.finishCalibration() : false",
+                                                        timeout=2.0,
+                                                    ))
+                                                except Exception:
+                                                    ok = False
                                                 cal_btn.set_text("Calibrate (3s)")
                                                 cal_btn.enable()
                                                 ui.notify(
@@ -1051,14 +1240,10 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                         cal_btn.on_click(start_calib)
 
                                         def toggle_cam(e) -> None:
-                                            session.use_vision = bool(e.value)
-                                            if session.use_vision:
-                                                VISION_TRACKER.start()
-                                                VISION_TRACKER.reset(reset_calibration=False)
-                                            else:
-                                                VISION_TRACKER.stop()
+                                            if bool(e.value) != session.use_vision:
+                                                _apply_vision_toggle(bool(e.value), sync_switch=False)
 
-                                        ui.switch("Cam", value=session.use_vision, on_change=toggle_cam).props("dense size=xs")
+                                        refs["cam_switch"] = ui.switch("Cam", value=session.use_vision, on_change=toggle_cam).props("dense size=xs")
 
                             sensor_labels["v_status"] = ui.label("Status: Camera Off").classes("text-xs font-mono text-slate-600")
                             sensor_labels["v_details"] = ui.label(
@@ -1072,13 +1257,9 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                                 ui.label("AUDIO").classes("text-[11px] font-semibold uppercase tracking-wider text-slate-500")
                                 if session.demo_mode:
                                     def toggle_mic(e) -> None:
-                                        session.use_audio = bool(e.value)
-                                        if session.use_audio:
-                                            AUDIO_TRACKER.start()
-                                            AUDIO_TRACKER.reset()
-                                        else:
-                                            AUDIO_TRACKER.stop()
-                                    ui.switch("Mic", value=session.use_audio, on_change=toggle_mic).props("dense size=xs")
+                                        if bool(e.value) != session.use_audio:
+                                            _apply_audio_toggle(bool(e.value), sync_switch=False)
+                                    refs["mic_switch"] = ui.switch("Mic", value=session.use_audio, on_change=toggle_mic).props("dense size=xs")
 
                             sensor_labels["a_details"] = ui.label(
                                 "Status: Mic Off\nRMS Level: --\nSpeech Time: --\nSilence Time: --\nVocal Bursts: --"
@@ -1141,22 +1322,30 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                             refresh_struggle_meter()
 
     def refresh_sensors_ui() -> None:
+        vs = _vision_snap_for(session)
+        aus = _audio_snap_for(session)
+        embed_blocked = any(
+            s is not None and "blocked in embed" in (getattr(s, "error", "") or "").lower()
+            for s in (vs, aus)
+        )
+        if refs["embed_banner"] is not None:
+            refs["embed_banner"].set_visibility(embed_blocked)
+
         if not sensor_labels:
             return
-        if not session.use_vision:
-            sensor_labels["v_status"].set_text("Status: Camera Off (opt-in)")
+        if not session.use_vision or vs is None:
+            sensor_labels["v_status"].set_text("Status: Camera Off")
             sensor_labels["v_status"].classes(replace="text-xs font-mono text-slate-500")
             sensor_labels["v_details"].set_text(
                 "Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --\nBrow (AU4): --"
             )
         else:
-            vs = VISION_TRACKER.get_snapshot()
             if not vs.camera_ok:
-                sensor_labels["v_status"].set_text(f"Status: Camera Offline ({vs.error or 'unavailable'})")
-                sensor_labels["v_status"].classes(replace="text-xs font-mono text-rose-600")
+                sensor_labels["v_status"].set_text(f"Status: {vs.error or 'Camera Offline'}")
+                sensor_labels["v_status"].classes(replace="text-xs font-mono text-amber-700" if "Starting" in (vs.error or "") else "text-xs font-mono text-rose-600")
                 sensor_labels["v_details"].set_text("Away Total: --\nCurrent Streak: --\nLongest Streak: --\nStreak Count: --\nHead Yaw: --\nHead Pitch: --\nBrow (AU4): --")
             elif not vs.model_loaded:
-                sensor_labels["v_status"].set_text("Status: Model Missing")
+                sensor_labels["v_status"].set_text(f"Status: {vs.error or 'Loading face model...'}")
                 sensor_labels["v_status"].classes(replace="text-xs font-mono text-amber-700")
             else:
                 if vs.face_detected is False:
@@ -1184,12 +1373,11 @@ def _render_workspace(session: SessionState, refresh, timers: list) -> None:
                     f"Brow (AU4): {brow_s}"
                 )
 
-        if not session.use_audio:
-            sensor_labels["a_details"].set_text("Status: Mic Off (opt-in)\nRMS Level: --\nSpeech Time: --\nSilence Time: --\nVocal Bursts: --")
+        if not session.use_audio or aus is None:
+            sensor_labels["a_details"].set_text("Status: Mic Off\nRMS Level: --\nSpeech Time: --\nSilence Time: --\nVocal Bursts: --")
         else:
-            aus = AUDIO_TRACKER.get_snapshot()
             if not aus.mic_ok:
-                sensor_labels["a_details"].set_text(f"Status: Mic Offline ({aus.error or 'unavailable'})\nRMS Level: --\nSpeech Time: --\nSilence Time: --\nVocal Bursts: --")
+                sensor_labels["a_details"].set_text(f"Status: {aus.error or 'Mic Offline'}\nRMS Level: --\nSpeech Time: --\nSilence Time: --\nVocal Bursts: --")
             else:
                 sensor_labels["a_details"].set_text(
                     f"Status: {aus.status_label}\n"
@@ -1270,7 +1458,7 @@ def workspace_page(sid: str | None = None, demo: int = 0) -> None:
         ws_sid = app.storage.user.get("workspace_sid")
         session = MANAGER.get(ws_sid)
         if session is None or not session.demo_mode:
-            session = MANAGER.create_session("WORKSPACE", demo_mode=True, use_vision=False, use_audio=False)
+            session = MANAGER.create_session("WORKSPACE", demo_mode=True, use_vision=True, use_audio=True)
             app.storage.user["workspace_sid"] = session.session_id
     elif sid:
         session = MANAGER.get(sid)
@@ -1379,8 +1567,8 @@ def admin_page() -> None:
 
                 # Row 2: Sensor & Practice Checkboxes separated cleanly below
                 with ui.row().classes("w-full items-center gap-4 flex-wrap pt-1"):
-                    cam_cb = ui.checkbox("Enable Vision (Webcam)", value=False)
-                    mic_cb = ui.checkbox("Enable Audio (RMS only)", value=False)
+                    cam_cb = ui.checkbox("Enable Vision (Webcam)", value=True)
+                    mic_cb = ui.checkbox("Enable Audio (RMS only)", value=True)
                     show_sens_cb = ui.checkbox("Show Sensors card", value=False)
                     skip_prac_cb = ui.checkbox("Skip Practice", value=False)
 
@@ -1560,10 +1748,12 @@ app.on_shutdown(_shutdown_sensors)
 
 
 def start_server() -> None:
-    port = int(CFG.get("app", {}).get("port", 8081))
+    port = int(os.environ.get("PORT", CFG.get("app", {}).get("port", 8081)))
+    host = os.environ.get("HOST", "0.0.0.0")
+    headless = bool(os.environ.get("PORT") or os.environ.get("HEADLESS"))
     title = CFG.get("app", {}).get("title", "C Debugging Workspace")
     secret = os.environ.get("EMPATHY_STORAGE_SECRET", "empathy-local-study-secret")
-    ui.run(title=title, port=port, storage_secret=secret, reload=False)
+    ui.run(title=title, host=host, port=port, storage_secret=secret, reload=False, show=not headless)
 
 
 if __name__ in {"__main__", "__mp_main__"}:

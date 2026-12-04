@@ -1,3 +1,13 @@
+---
+title: EMPATHY C Debugging Study
+emoji: 💻
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # Empathy Multimodal Project — *When Empathy Annoys*
 
 An experimental C debugging workbench (NiceGUI + offline Monaco Editor + `gcc -Wall` + natural female neural TTS + opt-in Vision & RMS-only Audio frustration sensors) built for the **EMPATHY** term project at De La Salle University (AY 2026–2027, Term 1).

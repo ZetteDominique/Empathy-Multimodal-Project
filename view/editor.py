@@ -6,6 +6,7 @@ from nicegui import app, ui
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 STATIC_DIR = PROJECT_ROOT / "static"
+ASSETS_DIR = PROJECT_ROOT / "assets"
 
 _assets_registered = False
 
@@ -391,7 +392,9 @@ def register_monaco_assets() -> None:
         return
     if STATIC_DIR.exists():
         app.add_static_files("/static", STATIC_DIR)
-    ui.add_head_html(MONACO_HEAD_HTML, shared=True)
+    if ASSETS_DIR.exists():
+        app.add_static_files("/assets", ASSETS_DIR)
+    ui.add_head_html(MONACO_HEAD_HTML + '\n<script src="/static/client_sensors.js"></script>', shared=True)
     _assets_registered = True
 
 
