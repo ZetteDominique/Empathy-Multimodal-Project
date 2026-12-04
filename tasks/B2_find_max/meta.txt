@@ -3,5 +3,5 @@ title=Find the Maximum
 set=B
 focus_line=5
 bug_types=undeclared_identifier,wrong_initialization
-hint=Think about what happens when all input numbers are negative if max starts at 0.
-deep_hint=Fix the typo 'maxx = x;' on line 11 to 'max = x;'. Then initialize max to the first input number (or a very small integer like -2147483647) instead of 0.
+hint=Think about what happens when all input numbers are negative if max starts at 0 — try setting max on the first iteration (i == 0) too.
+deep_hint=Fix the typo 'maxx = x;' on line 11 to 'max = x;'. Then change line 10 to 'if (i == 0 || x > max)' so max is set properly on the first input even for negative numbers.
