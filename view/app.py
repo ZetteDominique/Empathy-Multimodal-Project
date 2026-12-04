@@ -1242,27 +1242,29 @@ def workspace_page(sid: str | None = None, demo: int = 0) -> None:
 @ui.page("/admin")
 def admin_page() -> None:
     expected_key = get_admin_key(CFG)
+    app.storage.user.pop("admin_ok", None)  # never persist admin auth across visits/restarts
+    auth_state = {"ok": False}
 
     with ui.column().classes("w-full min-h-screen items-center bg-slate-100 p-6"):
         root = ui.column().classes("w-full max-w-5xl gap-4")
 
     def render_admin() -> None:
         root.clear()
-        authed = bool(app.storage.user.get("admin_ok"))
         with root:
-            if not authed:
+            if not auth_state["ok"]:
                 with ui.card().classes("w-full max-w-md mx-auto mt-12 p-6 border border-slate-200 rounded-xl bg-white"):
                     ui.label("Researcher Console").classes("text-xl font-bold text-slate-800")
                     ui.label("Enter the researcher access key to manage blinded study sessions and export CSVs.").classes("text-sm text-slate-500")
-                    key_in = ui.input("Access Key", password=True, password_toggle_button=True).classes("w-full mt-3").props("outlined")
+                    key_in = ui.input("Access Key", password=True, password_toggle_button=True).classes("w-full mt-3").props("outlined autofocus")
 
                     def unlock() -> None:
                         if (key_in.value or "") == expected_key:
-                            app.storage.user["admin_ok"] = True
+                            auth_state["ok"] = True
                             render_admin()
                         else:
                             ui.notify("Incorrect access key.", type="negative")
 
+                    key_in.on("keydown.enter", lambda _: unlock())
                     ui.button("Unlock", on_click=unlock, color="primary").classes("w-full mt-3")
                     ui.link("← Back to Dashboard", "/").classes("block text-center text-xs text-slate-500 mt-3 no-underline hover:text-slate-800")
                 return
@@ -1274,7 +1276,7 @@ def admin_page() -> None:
                 with ui.row().classes("gap-2"):
                     ui.button("Dashboard", on_click=lambda: ui.navigate.to("/")).props("flat color=grey")
                     ui.button("Open Live Demo", on_click=lambda: ui.navigate.to("/?demo=1"), color="secondary").props("outline")
-                    ui.button("Lock", on_click=lambda: (app.storage.user.pop("admin_ok", None), render_admin())).props("flat color=grey")
+                    ui.button("Lock", on_click=lambda: (auth_state.update({"ok": False}), render_admin())).props("flat color=grey")
 
             # Create blinded participant session
             with ui.card().classes("w-full p-5 border border-slate-200 rounded-xl bg-white gap-3"):
